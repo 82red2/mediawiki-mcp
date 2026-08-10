@@ -1,0 +1,28 @@
+services:
+  mediawiki-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mediawiki-mcp:latest
+    container_name: mediawiki-mcp
+    restart: unless-stopped
+    command: ["node", "dist/index.js", "--remote"]
+    ports:
+      - "${PORT:-3001}:3001"
+    environment:
+      # Required
+      - MEDIAWIKI_URL=${MEDIAWIKI_URL}
+      - MEDIAWIKI_USERNAME=${MEDIAWIKI_USERNAME}
+      - MEDIAWIKI_PASSWORD=${MEDIAWIKI_PASSWORD}
+      # Optional
+      - MEDIAWIKI_API_PATH=${MEDIAWIKI_API_PATH:-/w/api.php}
+      - HOST=${HOST:-0.0.0.0}
+      - PORT=${PORT:-3001}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - READ_ONLY=${READ_ONLY:-false}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

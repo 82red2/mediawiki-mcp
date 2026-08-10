@@ -1,0 +1,66 @@
+{
+  "name": "@82org2/mediawiki-mcp",
+  "version": "0.0.1",
+  "description": "MCP server for MediaWiki",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "mediawiki-mcp": "dist/index.js"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx watch src/index.ts",
+    "dev:stdio": "tsx src/index.ts",
+    "dev:remote": "tsx src/index.ts --remote",
+    "start:stdio": "node dist/index.js",
+    "start:remote": "node dist/index.js --remote",
+    "test": "vitest run --passWithNoTests",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/82org2/mediawiki-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "mediawiki",
+    "model-context-protocol",
+    "ai",
+    "llm"
+  ],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/82org2/mediawiki-mcp/issues"
+  },
+  "homepage": "https://github.com/82org2/mediawiki-mcp#readme",
+  "dependencies": {
+    "@modelcontextprotocol/express": "^2.0.0-beta.2",
+    "@modelcontextprotocol/node": "^2.0.0-beta.3",
+    "@modelcontextprotocol/server": "^2.0.0-beta.3",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "pino": "^10.3.1",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.0.0",
+    "pino-pretty": "^13.1.3",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.0",
+    "vitest": "^4.1.10"
+  }
+}

@@ -1,0 +1,317 @@
+// src/server.ts
+
+import { McpServer } from "@modelcontextprotocol/server";
+import * as z from "zod";
+
+import packageJson from "../package.json" with { type: "json" };
+
+import { getConfig } from "./config.js";
+import { getLogger } from "./logger.js";
+import {
+  deletePage,
+  editPage,
+  movePage,
+  readPage,
+  searchPages,
+} from "./mediawiki.js";
+
+/**
+ * Factory that builds a fresh McpServer with all MediaWiki tools registered.
+ *
+ * Called once per:
+ *   - stdio connection (by serveStdio)
+ *   - HTTP request (by createMcpHandler)
+ *
+ * The same factory backs both transports — define tools once, serve everywhere.
+ */
+export function createMediaWikiServer(): McpServer {
+  const config = getConfig();
+  const log = getLogger().child({ component: "McpServer" });
+  const writeToolsDisabled = config.readOnly;
+
+  const instructions = writeToolsDisabled
+    ? "MCP server for MediaWiki (READ-ONLY MODE). Write tools such as " +
+      "edit-page, delete-page, and move-page are disabled. Use search-pages " +
+      "to find content and read-page to fetch a full page."
+    : "MCP server for MediaWiki. Use search-pages to find content, " +
+      "read-page to fetch a page, and edit-page to create or modify pages.";
+
+  const server = new McpServer(
+    { name: "mediawiki-mcp", version: packageJson.version },
+    {
+      capabilities: { tools: {} },
+      instructions,
+    },
+  );
+
+  registerReadTools(server);
+
+  if (!writeToolsDisabled) {
+    registerWriteTools(server);
+    log.info("write tools registered");
+  } else {
+    log.warn("running in read-only mode: write tools are disabled");
+  }
+
+  return server;
+}
+
+/** Register all read-only tools (safe in both normal and read-only mode). */
+function registerReadTools(server: McpServer): void {
+  registerSearchPages(server);
+  registerReadPage(server);
+}
+
+/** Register write/mutation tools (skipped when READ_ONLY is enabled). */
+function registerWriteTools(server: McpServer): void {
+  registerEditPage(server);
+  registerDeletePage(server);
+  registerMovePage(server);
+}
+
+/** Register the search-pages tool (full-text search). */
+function registerSearchPages(server: McpServer): void {
+  server.registerTool(
+    "search-pages",
+    {
+      description:
+        "Search for pages in the wiki using MediaWiki full-text search. " +
+        "Returns matching pages with title, page ID, snippet, size, and word count.",
+      inputSchema: z.object({
+        query: z.string().min(1).describe("The search query string"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Maximum number of results (default: 10)"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ query, limit }) => {
+      const result = await searchPages(query, limit ?? 10);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    },
+  );
+}
+
+/** Register the read-page tool (fetch a single page by title). */
+function registerReadPage(server: McpServer): void {
+  server.registerTool(
+    "read-page",
+    {
+      description:
+        "Read a single wiki page by title. Returns the page title, page ID, " +
+        "rendered HTML content, and the raw wikitext when available.",
+      inputSchema: z.object({
+        title: z.string().min(1).describe("The page title"),
+      }),
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async ({ title }) => {
+      const page = await readPage(title);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(page, null, 2),
+          },
+        ],
+      };
+    },
+  );
+}
+
+/** Register the edit-page tool (create or modify a page). */
+function registerEditPage(server: McpServer): void {
+  server.registerTool(
+    "edit-page",
+    {
+      description:
+        "Create or edit a wiki page by title. Uses the Action API action=edit " +
+        "with title, content, summary, minor flag, and bot flag.",
+      inputSchema: z.object({
+        title: z.string().min(1).describe("The page title"),
+        content: z.string().min(1).describe("The new page content (wikitext)"),
+        summary: z
+          .string()
+          .optional()
+          .describe("Edit summary shown in the page history"),
+        minor: z
+          .boolean()
+          .optional()
+          .describe("Mark as a minor edit (default: false)"),
+        bot: z
+          .boolean()
+          .optional()
+          .describe("Mark as a bot edit (default: true)"),
+      }),
+      annotations: {
+        destructiveHint: true,
+      },
+    },
+    async ({ title, content, summary, minor, bot }) => {
+      const result = await editPage(
+        title,
+        content,
+        summary,
+        minor ?? false,
+        bot ?? true,
+      );
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    },
+  );
+}
+
+/** Register the delete-page tool (delete a page, with dry-run/confirm). */
+function registerDeletePage(server: McpServer): void {
+  server.registerTool(
+    "delete-page",
+    {
+      description:
+        "Delete a wiki page by title. Destructive. By default runs in dry-run " +
+        "mode — fetches the page and returns a preview without deleting. " +
+        "Set confirm=true to actually delete the page.",
+      inputSchema: z.object({
+        title: z.string().min(1).describe("The title of the page to delete"),
+        confirm: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set to true to actually delete. Omit/false = dry-run preview only (default).",
+          ),
+      }),
+      annotations: {
+        destructiveHint: true,
+      },
+    },
+    async ({ title, confirm }) => {
+      if (!confirm) {
+        const page = await readPage(title);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  dryRun: true,
+                  wouldDelete: true,
+                  page: {
+                    title: page.title,
+                    pageId: page.pageId,
+                    contentModel: page.contentModel,
+                    latest: page.latest,
+                  },
+                  message:
+                    "Dry run — page was NOT deleted. Re-call with confirm=true to delete.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      const result = await deletePage(title);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Page '${title}' deleted successfully.`,
+          },
+        ],
+        isError: !result.success,
+      };
+    },
+  );
+}
+
+/** Register the move-page tool (move/rename a page, with dry-run/confirm). */
+function registerMovePage(server: McpServer): void {
+  server.registerTool(
+    "move-page",
+    {
+      description:
+        "Move/rename a wiki page from one title to another. Destructive. " +
+        "By default runs in dry-run mode — previews the source page without " +
+        "moving. Set confirm=true to actually move the page.",
+      inputSchema: z.object({
+        fromTitle: z.string().min(1).describe("The current page title"),
+        toTitle: z.string().min(1).describe("The new page title"),
+        reason: z.string().optional().describe("Reason for the move"),
+        confirm: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set to true to actually move. Omit/false = dry-run preview only (default).",
+          ),
+      }),
+      annotations: {
+        destructiveHint: true,
+      },
+    },
+    async ({ fromTitle, toTitle, reason, confirm }) => {
+      if (!confirm) {
+        const page = await readPage(fromTitle);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  dryRun: true,
+                  wouldMove: true,
+                  fromTitle,
+                  toTitle,
+                  reason,
+                  page: {
+                    title: page.title,
+                    pageId: page.pageId,
+                    contentModel: page.contentModel,
+                    latest: page.latest,
+                  },
+                  message:
+                    "Dry run — page was NOT moved. Re-call with confirm=true to move.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      const result = await movePage(fromTitle, toTitle, reason);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Page '${fromTitle}' moved to '${toTitle}' successfully.`,
+          },
+        ],
+        isError: !result.success,
+      };
+    },
+  );
+}

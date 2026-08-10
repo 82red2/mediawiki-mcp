@@ -1,1 +1,271 @@
 # mediawiki-mcp
+
+A [Model Context Protocol](https://modelcontextprotocol.io) server for [MediaWiki](https://www.mediawiki.org/). It exposes MediaWiki page search, retrieval, and maintenance (edit, delete, move) capabilities as MCP tools that any MCP-compatible AI client can invoke.
+
+## Features
+
+- Full-text page search
+- Single page retrieval by title
+- Page edit or creation by title
+- Page delete with dry-run/confirm safety flag
+- Page move/rename with dry-run/confirm safety flag
+- Two transport modes: stdio (local) and Streamable HTTP (remote)
+
+## Prerequisites
+
+- Node.js >= 24.0.0
+- A running MediaWiki instance
+- A bot password or user account with edit, delete, and move permissions (write mode only)
+
+For write operations, MediaWiki recommends a [bot password](https://www.mediawiki.org/wiki/Manual:Bot_passwords) generated from `Special:BotPasswords`. If your bot password has a separate name (e.g. `mybot@myapp`), pass the full `username` as `mybot@myapp` via `MEDIAWIKI_USERNAME` and the generated password via `MEDIAWIKI_PASSWORD`.
+
+## Setup guide
+
+For a step-by-step walkthrough of creating a MediaWiki bot password, granting permissions, filling in `.env`, and connecting an MCP client, see [`docs/setup.md`](docs/setup.md).
+
+## Installation
+
+### From GitHub Packages (private — recommended for other machines)
+
+`mediawiki-mcp` is published as a private package to the GitHub Packages npm
+registry. Installing requires a [classic PAT](https://github.com/settings/tokens)
+with `read:packages` (fine-grained tokens are **not** supported).
+
+1. Create `~/.npmrc` on the target machine (user-level, not committed):
+
+   ```
+   //npm.pkg.github.com/:_authToken=<your-read:packages-PAT>
+   @82org2:registry=https://npm.pkg.github.com
+   ```
+
+2. Install globally or run one-off:
+
+   ```bash
+   # global install
+   npm install -g @82org2/mediawiki-mcp
+   mediawiki-mcp        # binary on PATH (shebang → dist/index.js)
+
+   # one-off run (no global install)
+   npx @82org2/mediawiki-mcp
+   ```
+
+The `package.json` name, version, and `publishConfig` are already wired for
+this path; `bin` + the `#!/usr/bin/env node` shebang enable the `npx`/global flow.
+
+### From source (development)
+
+Clone the repository and build from source:
+
+```bash
+git clone https://github.com/82org2/mediawiki-mcp.git
+cd mediawiki-mcp
+npm install
+npm run build
+```
+
+## Configuration
+
+All configuration is provided through environment variables (or a `.env` file in the working directory). The server uses [Zod](https://zod.dev/) for validation and will fail fast with a clear error if any required value is missing or malformed.
+
+| Variable              | Required | Default        | Description                                                       |
+| --------------------- | -------- | -------------- | ----------------------------------------------------------------- |
+| `MEDIAWIKI_URL`       | Yes      |                | Base URL of the MediaWiki instance (e.g. `https://wiki.example.com`) |
+| `MEDIAWIKI_API_PATH`  | No       | `/w/api.php`   | MediaWiki Action API path (must start with `/`)                  |
+| `MEDIAWIKI_USERNAME`  | Yes*     |                | Bot username or user account for authenticated edits               |
+| `MEDIAWIKI_PASSWORD`  | Yes*     |                | Bot password or user account password                             |
+| `HOST`                | No       | `0.0.0.0`      | Host to bind the HTTP server (remote mode only)                   |
+| `PORT`                | No       | `3001`         | Port for the HTTP server (remote mode only)                       |
+| `LOG_LEVEL`           | No       | `info`         | Log level: `fatal`, `error`, `warn`, `info`, `debug`, or `trace` |
+| `READ_ONLY`           | No       | `false`        | When `true`, disables all write/mutation tools (see below)        |
+
+\* Required when `READ_ONLY=false`. When `READ_ONLY=true`, credentials are not needed.
+
+Example `.env` file:
+
+```env
+MEDIAWIKI_URL=https://wiki.example.com
+MEDIAWIKI_USERNAME=MyBot@mediabot
+MEDIAWIKI_PASSWORD=very-secret-bot-password
+```
+
+## Usage
+
+### Running from source
+
+```bash
+# stdio mode (default — for local MCP clients)
+npm run dev          # development with tsx watch
+npm run start:stdio  # production from compiled output
+
+# remote mode (Streamable HTTP)
+npm run dev:remote   # development
+npm run start:remote # production
+```
+
+### Transport modes
+
+**stdio (default)** — Designed for local MCP clients (e.g. Claude Desktop, VS Code Copilot). The server communicates over stdin/stdout. Logging is written to stderr so it never interferes with the MCP message channel.
+
+**remote (`--remote` flag)** — Serves MCP traffic over Streamable HTTP at the `/mcp` endpoint, suitable for remote or networked clients. A health check endpoint is available at `/health` for container orchestration liveness probes.
+
+### Read-only mode
+
+Set `READ_ONLY=true` (or `1`) to run the server without any write/mutation tools. In this mode the following tools are **not** registered: `edit-page`, `delete-page`, and `move-page`. This is useful when exposing the server to untrusted AI clients or public endpoints. `search-pages` and `read-page` remain available.
+
+Logging is written via [Pino](https://getpino.io/), and secrets such as the `MEDIAWIKI_PASSWORD` and `Authorization` header are automatically redacted from log output.
+
+### Client configuration
+
+#### Claude Desktop
+
+Add the following to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "mediawiki": {
+      "command": "node",
+      "args": ["/path/to/mediawiki-mcp/dist/index.js"],
+      "env": {
+        "MEDIAWIKI_URL": "https://wiki.example.com",
+        "MEDIAWIKI_USERNAME": "MyBot@mediabot",
+        "MEDIAWIKI_PASSWORD": "very-secret-bot-password"
+      }
+    }
+  }
+}
+```
+
+If you installed globally via GitHub Packages (`npm i -g @82org2/mediawiki-mcp`),
+use the binary directly instead — no `node` wrapper or absolute path needed:
+
+```json
+{
+  "mcpServers": {
+    "mediawiki": {
+      "command": "mediawiki-mcp",
+      "env": {
+        "MEDIAWIKI_URL": "https://wiki.example.com",
+        "MEDIAWIKI_USERNAME": "MyBot@mediabot",
+        "MEDIAWIKI_PASSWORD": "very-secret-bot-password"
+      }
+    }
+  }
+}
+```
+
+#### Remote (Streamable HTTP)
+
+Start the server in remote mode:
+
+```bash
+npm run start:remote
+```
+
+Then point your MCP client to `http://localhost:3001/mcp`.
+
+### Docker
+
+A multi-stage `Dockerfile` and `docker-compose.yml` are included for self-hosted deployment.
+
+1. Copy `.env.example` to `.env` and fill in `MEDIAWIKI_URL`, `MEDIAWIKI_USERNAME`, and `MEDIAWIKI_PASSWORD`.
+2. Build and start the container in remote (Streamable HTTP) mode:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+3. Point your MCP client to `http://localhost:3001/mcp`.
+
+The compose file runs the server with `--remote`, exposes port `3001`, maps all documented environment variables from `.env`, and includes a health check against `/health`. Set `READ_ONLY=true` in `.env` to disable write tools in containerized deployments.
+
+## Tools
+
+The server registers the following MCP tools:
+
+### search-pages
+
+Full-text search across the wiki using the MediaWiki Action API (`list=search`). Returns matching pages with title, page ID, snippet, size, and word count.
+
+| Parameter | Type   | Required | Description                          |
+| --------- | ------ | -------- | ------------------------------------ |
+| `query`   | string | Yes      | The search query string (min length 1) |
+| `limit`   | number | No       | Maximum number of results (1–100, default: 10) |
+
+### read-page
+
+Read a single wiki page by title. Returns the page title, page ID, rendered HTML content, and the raw wikitext when available.
+
+| Parameter | Type   | Required | Description           |
+| --------- | ------ | -------- | --------------------- |
+| `title`   | string | Yes      | The page title        |
+
+### edit-page
+
+Create or edit a wiki page by title. Uses the Action API `action=edit` with title, content, summary, minor flag, and bot flag.
+
+| Parameter | Type    | Required | Description                                |
+| --------- | ------- | -------- | ------------------------------------------ |
+| `title`   | string  | Yes      | The page title                             |
+| `content` | string  | Yes      | The new page content (wikitext)            |
+| `summary` | string  | No       | Edit summary shown in the page history     |
+| `minor`   | boolean | No       | Mark as a minor edit (default: false)      |
+| `bot`     | boolean | No       | Mark as a bot edit (default: true)         |
+
+### delete-page
+
+Delete a wiki page by title. Destructive. By default runs in **dry-run** mode — fetches the page and returns a preview without deleting. Set `confirm=true` to actually delete the page.
+
+| Parameter | Type    | Required | Description                                                            |
+| --------- | ------- | -------- | ---------------------------------------------------------------------- |
+| `title`   | string  | Yes      | The title of the page to delete                                        |
+| `confirm` | boolean | No       | `true` to delete; omit/`false` for a dry-run preview only (default) |
+
+### move-page
+
+Move/rename a wiki page from one title to another. Destructive. By default runs in **dry-run** mode — previews the source page without moving. Set `confirm=true` to actually move the page.
+
+| Parameter   | Type    | Required | Description                                                            |
+| ----------- | ------- | -------- | ---------------------------------------------------------------------- |
+| `fromTitle` | string  | Yes      | The current page title                                                 |
+| `toTitle`   | string  | Yes      | The new page title                                                     |
+| `reason`    | string  | No       | Reason for the move                                                    |
+| `confirm`   | boolean | No       | `true` to move; omit/`false` for a dry-run preview only (default)   |
+
+## Development
+
+### Scripts
+
+| Script                 | Description                                      |
+| ---------------------- | ------------------------------------------------ |
+| `npm run build`        | Compile TypeScript to `dist/`                    |
+| `npm run typecheck`    | Type-check without emitting output               |
+| `npm run dev`          | Run in stdio mode with tsx watch (auto-reload)   |
+| `npm run dev:stdio`    | Run in stdio mode with tsx (no watch)            |
+| `npm run dev:remote`   | Run in remote mode with tsx (no watch)           |
+| `npm run start:stdio`  | Run compiled output in stdio mode              |
+| `npm run start:remote` | Run compiled output in remote mode             |
+| `npm test`             | Run tests once with Vitest (passes if no tests exist) |
+| `npm run test:watch`   | Run tests in watch mode                          |
+| `npm run test:coverage`| Run tests with coverage report                   |
+
+### Project structure
+
+```
+mediawiki-mcp/
+  src/
+    config.ts      -- Environment configuration with Zod validation
+    index.ts       -- Entry point; selects stdio or remote transport
+    logger.ts      -- Pino logger (stderr-safe for stdio mode)
+    server.ts      -- MCP server factory and tool registration
+    mediawiki.ts   -- MediaWiki Action/REST API client
+    types.ts       -- MediaWiki API type declarations
+  docs/
+    setup.md       -- Step-by-step setup guide (bot account, env vars, clients)
+  package.json
+  tsconfig.json
+```
+
+## License
+
+ISC

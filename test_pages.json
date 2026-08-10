@@ -1,0 +1,8 @@
+[
+  {
+    "id": 67,
+    "path": "learning/design-patterns",
+    "title": "Design Patterns",
+    "content": "<h1>Design Patterns</h1>\n<p>A practical, pattern-by-pattern guide to writing maintainable, flexible software.</p>\n\n<h2 id=\"creational\">Creational Patterns</h2>\n<table>\n<thead><tr><th>#</th><th>Chapter</th><th>Status</th><th>Concept</th><th>Theory</th><th>Code</th></tr></thead>\n<tbody>\n<tr><td>01</td><td><strong>Introduction to Design Patterns</strong></td><td>In Progress</td><td><a href=\"/learning/design-patterns/01-introduction\">Read</a></td><td><a href=\"/learning/design-patterns/01-introduction/quiz-theory\">Theory</a></td><td><a href=\"/learning/design-patterns/01-introduction/quiz-code\">Code</a></td></tr>\n</tbody>\n</table>\n"
+  }
+]
