@@ -1,6 +1,6 @@
 {
   "name": "@82org2/mediawiki-mcp",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "MCP server for MediaWiki",
   "type": "module",
   "main": "dist/index.js",
