@@ -46,23 +46,37 @@ export function getLogger(): Logger {
       },
     };
 
-    // In development: use pino-pretty transport (writes to stderr by default)
-    // In production: raw JSON to stderr (stream is second argument)
-    if (process.env.NODE_ENV !== "production") {
-      _logger = pino({
+    // CRITICAL: stdout is the MCP JSON-RPC channel in stdio mode.
+    // All log output MUST go to stderr, never stdout.
+    //
+    // Production (no transport): pino's second arg pins the destination
+    // stream directly — straightforward.
+    //
+    // Development (pino-pretty transport): the parent destination argument
+    // is ignored by the transport worker, which writes to stdout by
+    // default. The transport's own `destination` option accepts a fd
+    // number; 2 = stderr, 1 = stdout. Pinning it to 2 forces the worker
+    // to write to stderr regardless of inherited stdio redirections.
+    const isProd = process.env.NODE_ENV === "production";
+    _logger = pino(
+      {
         ...baseOptions,
-        transport: {
-          target: "pino-pretty",
-          options: {
-            colorize: true,
-            translateTime: "SYS:HH:MM:ss.l",
-            ignore: "pid,hostname,service",
-          },
-        },
-      });
-    } else {
-      _logger = pino(baseOptions, process.stderr);
-    }
+        ...(isProd
+          ? {}
+          : {
+              transport: {
+                target: "pino-pretty",
+                options: {
+                  colorize: true,
+                  translateTime: "SYS:HH:MM:ss.l",
+                  ignore: "pid,hostname,service",
+                  destination: 2, // 2 = stderr fd; never use 1 here
+                },
+              },
+            }),
+      },
+      process.stderr,
+    );
   }
   return _logger;
 }
