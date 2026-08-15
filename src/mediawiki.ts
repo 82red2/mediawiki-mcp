@@ -207,7 +207,15 @@ export async function searchPages(
   const log = getLogger().child({ operation: "searchPages", query, limit });
   log.info("searching pages");
 
-  const data = (await getClient().apiRequest({
+  const client = getClient();
+  // If credentials are configured, log in so private wikis can be searched too.
+  // Without this, wikis with $wgGroupPermissions['*']['read'] = false return
+  // `readapidenied` for anonymous search requests.
+  if (getConfig().mediawiki.username && getConfig().mediawiki.password) {
+    await client.login();
+  }
+
+  const data = (await client.apiRequest({
     action: "query",
     list: "search",
     srsearch: query,
