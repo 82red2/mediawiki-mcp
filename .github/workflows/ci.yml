@@ -1,13 +1,14 @@
 # PR-time CI for @82org2/mediawiki-mcp.
-# Runs on the self-hosted runner (ovh-runner) for every pull request and
-# push to main. Gates every change on typecheck, tests, build, and a
-# high-severity dependency audit so Phase 1 follow-ups ship reviewable.
+# Runs inside a Node 24 container on the self-hosted runner.
+# The runner is configured to reject jobs that do not specify a container.
 
 name: CI
 
 on:
   workflow_dispatch:
+
   pull_request:
+
   push:
     branches:
       - main
@@ -22,6 +23,9 @@ concurrency:
 jobs:
   ci:
     runs-on: self-hosted
+
+    container:
+      image: node:24
 
     steps:
       - name: Checkout
