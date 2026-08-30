@@ -10,7 +10,9 @@ import type {
   SearchResponse,
 } from "./types.js";
 
-const USER_AGENT = "mediawiki-mcp/0.0.1";
+import packageJson from "../package.json" with { type: "json" };
+
+const USER_AGENT = `mediawiki-mcp/${packageJson.version}`;
 
 /** Error thrown when the MediaWiki API returns an explicit error object. */
 export class MediaWikiApiError extends Error {
@@ -75,13 +77,85 @@ async function sessionFetch(
   return res;
 }
 
-class MediaWikiClient {
+export class MediaWikiClient {
   readonly jar = new CookieJar();
   private loggedIn = false;
   private config: MediaWikiConfig;
+  private namespaceAliases?: Promise<Map<string, string>> | undefined;
 
   constructor(config: MediaWikiConfig) {
     this.config = config;
+  }
+
+  /**
+   * Resolve a user-supplied title that may use a namespace alias (e.g.
+   * "Project:Foo" or "WP:Foo") to the canonical MediaWiki form
+   * (e.g. "Development:Foo"). Falls back to the original title when:
+   *   - the title has no namespace prefix
+   *   - the prefix is already a canonical namespace name
+   *   - the siteinfo query fails (network error, private wiki, etc.)
+   *
+   * The siteinfo response is fetched at most once per client and cached.
+   */
+  async resolveNamespace(title: string): Promise<string> {
+    const colon = title.indexOf(":");
+    if (colon <= 0) return title;
+
+    const cache = (this.namespaceAliases ??= this.fetchNamespaceAliases());
+    let aliases: Map<string, string>;
+    try {
+      aliases = await cache;
+    } catch {
+      return title;
+    }
+
+    const prefix = title.slice(0, colon);
+    const canonical = aliases.get(prefix.toLowerCase());
+    if (!canonical) return title;
+    return `${canonical}:${title.slice(colon + 1)}`;
+  }
+
+  private async fetchNamespaceAliases(): Promise<Map<string, string>> {
+    const data = (await this.request({
+      action: "query",
+      meta: "siteinfo",
+      siprop: "namespaces|namespacealiases",
+    })) as {
+      query?: {
+        namespaces?: Record<string, { "*"?: string; canonical?: string }>;
+        namespacealiases?: { id: number; alias?: string }[];
+      };
+    };
+
+    const map = new Map<string, string>();
+    const namespaces = data.query?.namespaces ?? {};
+
+    // Build a numeric-id → canonical-name lookup. Some namespaces (Special,
+    // Media) have no canonical name; fall back to the localized "*" name.
+    const idToCanonical = new Map<number, string>();
+    for (const [idStr, ns] of Object.entries(namespaces)) {
+      const canonical = ns.canonical ?? ns["*"];
+      if (!canonical) continue;
+      idToCanonical.set(Number(idStr), canonical);
+    }
+
+    // Map every known way to refer to a namespace to its canonical form.
+    // Canonical names and "*" names map to themselves; aliases map to the
+    // canonical name of their parent namespace.
+    for (const ns of Object.values(namespaces)) {
+      const canonical = ns.canonical ?? ns["*"];
+      if (!canonical) continue;
+      map.set(canonical.toLowerCase(), canonical);
+      if (ns["*"]) map.set(ns["*"].toLowerCase(), canonical);
+    }
+    for (const alias of data.query?.namespacealiases ?? []) {
+      const aliasName = alias.alias;
+      if (!aliasName) continue;
+      const canonical = idToCanonical.get(alias.id);
+      if (!canonical) continue;
+      map.set(aliasName.toLowerCase(), canonical);
+    }
+    return map;
   }
 
   private async request(params: Record<string, string>): Promise<unknown> {
@@ -247,9 +321,14 @@ export async function readPage(title: string): Promise<Page> {
     await client.login();
   }
 
+  // Resolve namespace aliases (e.g. "Project:Foo" → "Development:Foo") so
+  // `read-page` honors the wiki's local alias map. Falls back to the
+  // original title if the siteinfo query fails.
+  const resolvedTitle = await client.resolveNamespace(title);
+
   const parseData = (await client.apiRequest({
     action: "parse",
-    page: title,
+    page: resolvedTitle,
     prop: "text|wikitext|properties|displaytitle",
     redirects: "1",
   })) as {
@@ -266,7 +345,7 @@ export async function readPage(title: string): Promise<Page> {
   if (!parse) {
     throw new MediaWikiApiError(
       "page_not_found",
-      `Page "${title}" could not be parsed. It may not exist or may have been deleted.`,
+      `Page "${resolvedTitle}" could not be parsed. It may not exist or may have been deleted.`,
     );
   }
 
@@ -281,7 +360,7 @@ export async function readPage(title: string): Promise<Page> {
       const revData = (await client.apiRequest({
         action: "query",
         prop: "revisions",
-        titles: title,
+        titles: resolvedTitle,
         rvslots: "main",
         rvprop: "content",
         rvlimit: "1",

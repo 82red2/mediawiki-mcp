@@ -104,7 +104,8 @@ MEDIAWIKI_USERNAME=MyUser@mediabot
 # Required for write mode — the generated bot password
 MEDIAWIKI_PASSWORD=your-generated-bot-password-here
 
-# Optional — defaults to /w/api.php; only change if your API is at a different path
+# Optional — defaults to /w/api.php. Some deployments use /api.php (e.g.
+# wiki.example.com) or /wiki/api.php. Verify by opening the URL below in a browser.
 MEDIAWIKI_API_PATH=/w/api.php
 
 # Optional — remote mode network binding
@@ -130,19 +131,29 @@ Use the public base URL of the wiki, **without a trailing slash** and **without 
 
 ### How to determine `MEDIAWIKI_API_PATH`
 
-The Action API endpoint is usually at:
+The Action API endpoint depends on how MediaWiki is installed. Common locations:
 
-```
-https://YOUR_WIKI_DOMAIN/w/api.php
+| Setup type | Typical API path | `MEDIAWIKI_API_PATH` |
+|-----------|------------------|----------------------|
+| Default short URLs | `https://YOUR_WIKI_DOMAIN/w/api.php` | `/w/api.php` |
+| Custom short URLs / root install | `https://YOUR_WIKI_DOMAIN/api.php` | `/api.php` |
+| Subdirectory install | `https://YOUR_WIKI_DOMAIN/wiki/api.php` | `/wiki/api.php` |
+
+For example, `https://wiki.example.com` serves its Action API at `https://wiki.example.com/api.php`, so the correct value is:
+
+```env
+MEDIAWIKI_API_PATH=/api.php
 ```
 
-If that works in a browser, keep the default `/w/api.php`. If your wiki is installed at `/wiki/api.php` or another custom path, set `MEDIAWIKI_API_PATH` accordingly (it must start with `/`).
+Verify the endpoint by visiting this URL in a browser or running:
 
-You can verify the endpoint by visiting:
+```bash
+curl -s "https://YOUR_WIKI_DOMAIN/YOUR_API_PATH?action=query&meta=siteinfo&siprop=general&format=json"
+```
 
-```
-https://YOUR_WIKI_DOMAIN/w/api.php?action=query&meta=siteinfo&siprop=general&format=json
-```
+A working endpoint returns a JSON object. If you get an HTML login page, the path is correct but the wiki requires authentication. If you get a 404, the path is wrong.
+
+`MEDIAWIKI_API_PATH` must always start with `/`.
 
 ---
 
@@ -319,21 +330,20 @@ When read-only mode is active, `MEDIAWIKI_USERNAME` and `MEDIAWIKI_PASSWORD` are
 - Ensure you copied the generated bot password, not your regular wiki password.
 - Verify the bot password has not been disabled or regenerated in `Special:BotPasswords`.
 
-### "rest_404" when reading a page
-
-- The page may not exist, or the REST API may be disabled on your wiki.
-- Confirm the REST API works by visiting `https://YOUR_WIKI_DOMAIN/w/rest.php/v1/page/Main_Page`.
-- For wikis with non-standard paths, ensure `MEDIAWIKI_URL` points to the correct base path.
-
 ### "You don't have permission to ..." when editing/deleting/moving
 
 - The user account that owns the bot password lacks the required MediaWiki permission.
 - Add the account to a group with `edit`, `delete`, and/or `move` rights via `Special:UserRights`.
 - Regenerate the bot password and grant the matching rights again.
 
-### Action API returns "No JSON"
+### Action API returns "No JSON" or HTML instead of JSON
 
-- Check that `MEDIAWIKI_API_PATH` points to the live `api.php` endpoint.
+- Check that `MEDIAWIKI_API_PATH` points to the live `api.php` endpoint. Verify with:
+  ```bash
+  curl -s "https://YOUR_WIKI_DOMAIN/YOUR_API_PATH?action=query&meta=siteinfo&format=json"
+  ```
+- If you get HTML (for example, a login page), the path is correct but the wiki may require authentication for API access.
+- If you get a 404, try `/api.php`, `/w/api.php`, or the path that matches your `LocalSettings.php` / rewrite rules.
 - Ensure the wiki is reachable from the host running the MCP server.
 
 ### CSRF token errors

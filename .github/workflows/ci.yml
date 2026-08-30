@@ -1,0 +1,48 @@
+# PR-time CI for @82org2/mediawiki-mcp.
+# Runs on every pull request and on push to main, on a hosted GitHub runner
+# (publish.yml still owns the self-hosted runner for tag-driven releases).
+# Gates every change on typecheck, tests, build, and a high-severity
+# dependency audit so Phase 1 follow-ups (and later PRs) ship reviewable.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Cancel any in-flight run for the same ref so rapid pushes don't pile up.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high

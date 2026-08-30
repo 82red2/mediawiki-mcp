@@ -25,33 +25,13 @@ export interface SearchResponse {
   };
 }
 
-/** Latest revision summary returned by the REST page metadata endpoint. */
-export interface LatestRevision {
-  id: number;
-  timestamp: string;
-}
-
-/** Raw REST API response from /page/{title}. */
-export interface RestPage {
-  id: number;
-  key: string;
-  title: string;
-  latest: LatestRevision;
-  content_model: string;
-  license: Record<string, unknown>;
-  html_url: string;
-}
-
-/** A page returned by read-page, combining REST HTML with optional wikitext. */
+/** A page returned by read-page, combining parse HTML with optional wikitext. */
 export interface Page {
   title: string;
   pageId: number;
   content: string;
   wikitext?: string | undefined;
   contentModel?: string | undefined;
-  key?: string | undefined;
-  latest?: LatestRevision | undefined;
-  license?: Record<string, unknown> | undefined;
 }
 
 /** Result of a successful edit/create/delete/move operation. */

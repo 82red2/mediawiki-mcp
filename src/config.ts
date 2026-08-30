@@ -68,8 +68,6 @@ export interface MediaWikiConfig {
   url: string;
   /** Full Action API endpoint URL (url + apiPath) */
   apiEndpoint: string;
-  /** Base REST API v1 endpoint URL, e.g. https://wiki.example.com/w/rest.php/v1 */
-  restEndpoint: string;
   /** Bot username for authenticated write operations */
   username?: string | undefined;
   /** Bot password for authenticated write operations */
@@ -110,7 +108,6 @@ function loadConfig(): AppConfig {
     mediawiki: {
       url: env.MEDIAWIKI_URL,
       apiEndpoint: `${env.MEDIAWIKI_URL}${env.MEDIAWIKI_API_PATH}`,
-      restEndpoint: `${env.MEDIAWIKI_URL}/w/rest.php/v1`,
       username: env.MEDIAWIKI_USERNAME,
       password: env.MEDIAWIKI_PASSWORD,
     },

@@ -220,7 +220,6 @@ function registerDeletePage(server: McpServer): void {
                     title: page.title,
                     pageId: page.pageId,
                     contentModel: page.contentModel,
-                    latest: page.latest,
                   },
                   message:
                     "Dry run — page was NOT deleted. Re-call with confirm=true to delete.",
@@ -289,7 +288,6 @@ function registerMovePage(server: McpServer): void {
                     title: page.title,
                     pageId: page.pageId,
                     contentModel: page.contentModel,
-                    latest: page.latest,
                   },
                   message:
                     "Dry run — page was NOT moved. Re-call with confirm=true to move.",

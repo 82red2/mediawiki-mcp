@@ -70,7 +70,7 @@ All configuration is provided through environment variables (or a `.env` file in
 | Variable              | Required | Default        | Description                                                       |
 | --------------------- | -------- | -------------- | ----------------------------------------------------------------- |
 | `MEDIAWIKI_URL`       | Yes      |                | Base URL of the MediaWiki instance (e.g. `https://wiki.example.com`) |
-| `MEDIAWIKI_API_PATH`  | No       | `/w/api.php`   | MediaWiki Action API path (must start with `/`)                  |
+| `MEDIAWIKI_API_PATH`  | No       | `/w/api.php`   | MediaWiki Action API path (must start with `/`). Common alternatives: `/api.php` for custom short URLs. Verify with `https://YOUR_WIKI_DOMAIN/YOUR_PATH?action=query&meta=siteinfo&format=json`. |
 | `MEDIAWIKI_USERNAME`  | Yes*     |                | Bot username or user account for authenticated edits               |
 | `MEDIAWIKI_PASSWORD`  | Yes*     |                | Bot password or user account password                             |
 | `HOST`                | No       | `0.0.0.0`      | Host to bind the HTTP server (remote mode only)                   |
@@ -86,6 +86,12 @@ Example `.env` file:
 MEDIAWIKI_URL=https://wiki.example.com
 MEDIAWIKI_USERNAME=MyBot@mediabot
 MEDIAWIKI_PASSWORD=very-secret-bot-password
+```
+
+If your wiki uses a non-standard Action API path (for example, `https://wiki.example.com/api.php`), add:
+
+```env
+MEDIAWIKI_API_PATH=/api.php
 ```
 
 ## Usage
@@ -134,6 +140,12 @@ Add the following to `claude_desktop_config.json`:
     }
   }
 }
+```
+
+If your wiki uses a non-standard Action API path (for example, `https://wiki.example.com/api.php`), add `MEDIAWIKI_API_PATH` to the `env` block:
+
+```json
+"MEDIAWIKI_API_PATH": "/api.php"
 ```
 
 If you installed globally via GitHub Packages (`npm i -g @82org2/mediawiki-mcp`),

@@ -44,6 +44,10 @@ docker-compose.override.yml
 *.pem
 *.key
 
+# Python (scratch artifacts not used by the TS build)
+__pycache__/
+*.pyc
+
 # LLM
 .claude/*
 .claude
