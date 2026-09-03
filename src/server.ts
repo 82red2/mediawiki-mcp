@@ -11,6 +11,7 @@ import {
   deletePage,
   editPage,
   movePage,
+  previewEditPage,
   readPage,
   searchPages,
 } from "./mediawiki.js";
@@ -141,8 +142,9 @@ function registerEditPage(server: McpServer): void {
     "edit-page",
     {
       description:
-        "Create or edit a wiki page by title. Uses the Action API action=edit " +
-        "with title, content, summary, minor flag, and bot flag.",
+        "Create or edit a wiki page by title. Destructive. By default runs in " +
+        "dry-run mode — previews the target page and proposed diff without " +
+        "editing. Set confirm=true to actually edit or create the page.",
       inputSchema: z.object({
         title: z.string().min(1).describe("The page title"),
         content: z.string().min(1).describe("The new page content (wikitext)"),
@@ -158,12 +160,30 @@ function registerEditPage(server: McpServer): void {
           .boolean()
           .optional()
           .describe("Mark as a bot edit (default: true)"),
+        confirm: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set to true to actually edit. Omit/false = dry-run preview only (default).",
+          ),
       }),
       annotations: {
         destructiveHint: true,
       },
     },
-    async ({ title, content, summary, minor, bot }) => {
+    async ({ title, content, summary, minor, bot, confirm }) => {
+      if (!confirm) {
+        const preview = await previewEditPage(title, content);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(preview, null, 2),
+            },
+          ],
+        };
+      }
+
       const result = await editPage(
         title,
         content,

@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
-import { MediaWikiClient } from "./mediawiki.js";
+import { MediaWikiClient, previewEditPage } from "./mediawiki.js";
 
 // getLogger calls getConfig, which needs a minimal environment even though the
 // tests instantiate MediaWikiClient directly with mock endpoints.
@@ -349,6 +349,106 @@ describe("MediaWikiClient CSRF token auto-refresh", () => {
     ).rejects.toThrow(/protectedpage/);
     // login + token + single edit attempt
     expect(mock.requests.length).toBe(3);
+
+    await mock.close();
+  });
+});
+
+describe("edit-page dry-run preview", () => {
+  function previewServer(existingTitle: string, existingWikitext: string): Promise<MockServer> {
+    return startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+
+      const action = body.get("action");
+      if (action === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: {
+                "0": { "*": "", canonical: "" },
+                "1": { "*": "Talk", canonical: "Talk" },
+              },
+              namespacealiases: [{ id: 1, alias: "Discussion" }],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (action === "parse") {
+        const page = body.get("page");
+        if (page === existingTitle) {
+          res.end(
+            JSON.stringify({
+              parse: {
+                title: existingTitle,
+                pageid: 42,
+                text: { "*": "<p>rendered</p>" },
+                wikitext: { "*": existingWikitext },
+                properties: { contentmodel: "wikitext" },
+              },
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ error: { code: "missingtitle", info: "Missing" } }));
+        return;
+      }
+
+      res.end(JSON.stringify({}));
+    });
+  }
+
+  it("previews an edit on an existing page", async () => {
+    const existing = "line one\nline two\nline three";
+    const mock = await previewServer("Existing", existing);
+    const client = makeClient(mock);
+
+    const preview = await previewEditPage(
+      "Existing",
+      "line one\nline two changed\nline three\nline four",
+      client,
+    );
+
+    expect(preview.dryRun).toBe(true);
+    expect(preview.title).toBe("Existing");
+    expect(preview.exists).toBe(true);
+    expect(preview.pageId).toBe(42);
+    expect(preview.contentModel).toBe("wikitext");
+    expect(preview.currentSize).toBe(existing.length);
+    expect(preview.addedLines).toBe(2); // "line two changed" + "line four"
+    expect(preview.removedLines).toBe(1); // "line two"
+
+    await mock.close();
+  });
+
+  it("previews creation of a new page", async () => {
+    const mock = await previewServer("Existing", "old content");
+    const client = makeClient(mock);
+
+    const preview = await previewEditPage("NewPage", "brand new content", client);
+
+    expect(preview.dryRun).toBe(true);
+    expect(preview.title).toBe("NewPage");
+    expect(preview.exists).toBe(false);
+    expect(preview.pageId).toBeUndefined();
+    expect(preview.currentSize).toBe(0);
+    expect(preview.newSize).toBe("brand new content".length);
+    expect(preview.addedLines).toBe(1);
+    expect(preview.removedLines).toBe(0);
+    expect(preview.message).toMatch(/will be created/);
+
+    await mock.close();
+  });
+
+  it("resolves namespace aliases in the preview", async () => {
+    const mock = await previewServer("Talk:Existing", "old content");
+    const client = makeClient(mock);
+
+    const preview = await previewEditPage("Discussion:Existing", "new content", client);
+
+    expect(preview.title).toBe("Talk:Existing");
+    expect(preview.exists).toBe(true);
 
     await mock.close();
   });

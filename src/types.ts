@@ -48,6 +48,21 @@ export interface MutationResponse {
   message?: string | undefined;
 }
 
+/** Dry-run preview for an edit operation. */
+export interface EditPreview {
+  dryRun: true;
+  title: string;
+  exists: boolean;
+  pageId?: number | undefined;
+  contentModel?: string | undefined;
+  currentSize: number;
+  newSize: number;
+  sizeDelta: number;
+  addedLines: number;
+  removedLines: number;
+  message: string;
+}
+
 /** Shape of a MediaWiki Action API error response. */
 export interface MediaWikiApiErrorBody {
   code: string;

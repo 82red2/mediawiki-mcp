@@ -5,6 +5,7 @@ import { getLogger } from "./logger.js";
 import type {
   ApiRequestOptions,
   ApiResult,
+  EditPreview,
   MediaWikiApiErrorBody,
   MediaWikiConfig,
   MutationResponse,
@@ -33,6 +34,45 @@ function isNetworkError(err: Error): boolean {
     msg.includes("socket") ||
     msg.includes("network")
   );
+}
+
+/** Count how many lines would be added and removed by a text replacement. */
+function computeLineDiff(
+  oldText: string,
+  newText: string,
+): { added: number; removed: number } {
+  const normalize = (line: string) => line.trimEnd();
+  const oldLines = oldText === "" ? [] : oldText.split(/\r?\n/).map(normalize);
+  const newLines = newText === "" ? [] : newText.split(/\r?\n/).map(normalize);
+
+  const countMap = (lines: string[]): Map<string, number> => {
+    const map = new Map<string, number>();
+    for (const line of lines) {
+      map.set(line, (map.get(line) ?? 0) + 1);
+    }
+    return map;
+  };
+
+  const oldCounts = countMap(oldLines);
+  const newCounts = countMap(newLines);
+
+  let added = 0;
+  for (const [line, count] of newCounts) {
+    const oldCount = oldCounts.get(line) ?? 0;
+    if (count > oldCount) {
+      added += count - oldCount;
+    }
+  }
+
+  let removed = 0;
+  for (const [line, count] of oldCounts) {
+    const newCount = newCounts.get(line) ?? 0;
+    if (count > newCount) {
+      removed += count - newCount;
+    }
+  }
+
+  return { added, removed };
 }
 
 /** Error thrown when the MediaWiki API returns an explicit error object. */
@@ -609,11 +649,12 @@ export async function searchPages(
  * for the raw wikitext. This keeps read-page on the same configurable API path as
  * search-pages and avoids the hardcoded REST API endpoint.
  */
-export async function readPage(title: string): Promise<Page> {
+export async function readPage(
+  title: string,
+  client: MediaWikiClient = getClient(),
+): Promise<Page> {
   const log = getLogger().child({ operation: "readPage", title });
   log.info("reading page");
-
-  const client = getClient();
   // If credentials are configured, log in so private wikis can be read too.
   if (getConfig().mediawiki.username && getConfig().mediawiki.password) {
     await client.login();
@@ -704,11 +745,10 @@ export async function editPage(
   summary?: string,
   minor?: boolean,
   bot = true,
+  client: MediaWikiClient = getClient(),
 ): Promise<MutationResponse> {
   const log = getLogger().child({ operation: "editPage", title });
   log.info("editing page");
-
-  const client = getClient();
   const params: Record<string, string> = {
     action: "edit",
     title,
@@ -749,6 +789,71 @@ export async function editPage(
     oldRevisionId: edit.oldrevid,
     newRevisionId: edit.newrevid,
     newTimestamp: edit.newtimestamp,
+  };
+}
+
+/**
+ * Preview an edit without modifying the wiki.
+ *
+ * Resolves namespace aliases, fetches the current page when it exists, and
+ * returns a diff summary (added/removed line counts, size delta). This is the
+ * dry-run counterpart to `editPage`.
+ */
+export async function previewEditPage(
+  title: string,
+  content: string,
+  client: MediaWikiClient = getClient(),
+): Promise<EditPreview> {
+  const log = getLogger().child({ operation: "previewEditPage", title });
+  log.info("previewing edit");
+
+  const resolvedTitle = await client.resolveNamespace(title);
+
+  let exists = false;
+  let currentContent = "";
+  let currentSize = 0;
+  let pageId: number | undefined;
+  let contentModel: string | undefined;
+
+  const missingCodes = new Set([
+    "missingtitle",
+    "page_not_found",
+    "invalidtitle",
+    "nosuchpageid",
+  ]);
+
+  try {
+    const page = await readPage(resolvedTitle, client);
+    exists = page.pageId > 0;
+    currentContent = page.wikitext ?? page.content ?? "";
+    currentSize = currentContent.length;
+    pageId = page.pageId;
+    contentModel = page.contentModel;
+  } catch (err) {
+    if (err instanceof MediaWikiApiError && missingCodes.has(err.code)) {
+      exists = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const diff = computeLineDiff(currentContent, content);
+  const newSize = content.length;
+
+  return {
+    dryRun: true,
+    title: resolvedTitle,
+    exists,
+    pageId,
+    contentModel,
+    currentSize,
+    newSize,
+    sizeDelta: newSize - currentSize,
+    addedLines: diff.added,
+    removedLines: diff.removed,
+    message: exists
+      ? "Dry run — page was NOT edited. Re-call with confirm=true to apply."
+      : "Dry run — page will be created. Re-call with confirm=true to create.",
   };
 }
 

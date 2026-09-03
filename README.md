@@ -6,7 +6,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [MediaWik
 
 - Full-text page search
 - Single page retrieval by title
-- Page edit or creation by title
+- Page edit or creation by title with dry-run/confirm safety flag
 - Page delete with dry-run/confirm safety flag
 - Page move/rename with dry-run/confirm safety flag
 - Two transport modes: stdio (local) and Streamable HTTP (remote)
@@ -214,15 +214,16 @@ Read a single wiki page by title. Returns the page title, page ID, rendered HTML
 
 ### edit-page
 
-Create or edit a wiki page by title. Uses the Action API `action=edit` with title, content, summary, minor flag, and bot flag.
+Create or edit a wiki page by title. Destructive. By default runs in **dry-run** mode — previews the target page, size delta, and added/removed line counts without editing. Set `confirm=true` to actually edit or create the page.
 
-| Parameter | Type    | Required | Description                                |
-| --------- | ------- | -------- | ------------------------------------------ |
-| `title`   | string  | Yes      | The page title                             |
-| `content` | string  | Yes      | The new page content (wikitext)            |
-| `summary` | string  | No       | Edit summary shown in the page history     |
-| `minor`   | boolean | No       | Mark as a minor edit (default: false)      |
-| `bot`     | boolean | No       | Mark as a bot edit (default: true)         |
+| Parameter | Type    | Required | Description                                                            |
+| --------- | ------- | -------- | ---------------------------------------------------------------------- |
+| `title`   | string  | Yes      | The page title                                                         |
+| `content` | string  | Yes      | The new page content (wikitext)                                        |
+| `summary` | string  | No       | Edit summary shown in the page history                                 |
+| `minor`   | boolean | No       | Mark as a minor edit (default: false)                                  |
+| `bot`     | boolean | No       | Mark as a bot edit (default: true)                                     |
+| `confirm` | boolean | No       | `true` to edit/create; omit/`false` for a dry-run preview only (default) |
 
 ### delete-page
 
