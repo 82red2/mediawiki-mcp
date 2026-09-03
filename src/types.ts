@@ -72,3 +72,23 @@ export interface MediaWikiTokenResponse {
     };
   };
 }
+
+/** Options for a single hardened Action API request. */
+export interface ApiRequestOptions {
+  /** Maximum milliseconds to wait for the HTTP response. */
+  timeoutMs?: number;
+  /** Maximum response body bytes to buffer. */
+  maxBytes?: number;
+  /** Number of retry attempts after the first failure. */
+  retries?: number;
+}
+
+/** Result returned by the hardened Action API request wrapper. */
+export interface ApiResult {
+  /** Parsed JSON response body. */
+  data: Record<string, unknown>;
+  /** True when the response body exceeded maxBytes and was truncated. */
+  truncated?: boolean;
+  /** Full content length when truncated (from Content-Length or bytes observed). */
+  fullSize?: number;
+}

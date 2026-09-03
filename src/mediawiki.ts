@@ -3,6 +3,8 @@
 import { getConfig } from "./config.js";
 import { getLogger } from "./logger.js";
 import type {
+  ApiRequestOptions,
+  ApiResult,
   MediaWikiApiErrorBody,
   MediaWikiConfig,
   MutationResponse,
@@ -13,6 +15,25 @@ import type {
 import packageJson from "../package.json" with { type: "json" };
 
 const USER_AGENT = `mediawiki-mcp/${packageJson.version}`;
+const DEFAULT_MAX_BYTES = 1024 * 1024; // 1 MiB
+const CSRF_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isNetworkError(err: Error): boolean {
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("fetch failed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("enotfound") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnreset") ||
+    msg.includes("socket") ||
+    msg.includes("network")
+  );
+}
 
 /** Error thrown when the MediaWiki API returns an explicit error object. */
 export class MediaWikiApiError extends Error {
@@ -82,6 +103,7 @@ export class MediaWikiClient {
   private loggedIn = false;
   private config: MediaWikiConfig;
   private namespaceAliases?: Promise<Map<string, string>> | undefined;
+  private csrfToken: { value: string; fetchedAt: number } | undefined;
 
   constructor(config: MediaWikiConfig) {
     this.config = config;
@@ -120,7 +142,7 @@ export class MediaWikiClient {
       action: "query",
       meta: "siteinfo",
       siprop: "namespaces|namespacealiases",
-    })) as {
+    })).data as {
       query?: {
         namespaces?: Record<string, { "*"?: string; canonical?: string }>;
         namespacealiases?: { id: number; alias?: string }[];
@@ -158,33 +180,241 @@ export class MediaWikiClient {
     return map;
   }
 
-  private async request(params: Record<string, string>): Promise<unknown> {
-    const body = new URLSearchParams({ ...params, format: "json" });
-    const res = await sessionFetch(this, this.config.apiEndpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-    });
+  private async request(
+    params: Record<string, string>,
+    opts: ApiRequestOptions = {},
+  ): Promise<ApiResult> {
+    const timeoutMs = opts.timeoutMs ?? this.config.httpTimeoutMs;
+    const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+    const maxRetries = opts.retries ?? 3;
 
-    const text = await res.text();
-    let data: Record<string, unknown>;
+    // Always include maxlag so the wiki can throttle us politely.
+    const body = new URLSearchParams({ ...params, format: "json", maxlag: "5" });
+    const startedAt = Date.now();
+    const totalDeadlineMs = Math.min(timeoutMs * 2, 60000);
+
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const res = await sessionFetch(this, this.config.apiEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (!res.ok) {
+          const retryable = res.status === 429 || (res.status >= 500 && res.status < 600);
+          if (retryable) {
+            lastError = new MediaWikiApiError(
+              res.status === 429 ? "ratelimited" : "server_error",
+              `HTTP ${res.status}: ${res.statusText}`,
+            );
+            if (attempt < maxRetries) {
+              const delayMs = this.computeRetryDelay({
+                attempt,
+                reason: res.status === 429 ? "ratelimited" : "server_error",
+                retryAfterHeader: res.headers.get("retry-after") ?? undefined,
+                startedAt,
+                totalDeadlineMs,
+              });
+              if (delayMs > 0) {
+                await sleep(delayMs);
+                continue;
+              }
+            }
+          }
+          throw new MediaWikiApiError(
+            "http_error",
+            `HTTP ${res.status}: ${res.statusText}`,
+          );
+        }
+
+        const { data, truncated, fullSize } = await this.readJsonResponse(
+          res,
+          maxBytes,
+        );
+
+        if (data.error) {
+          const err = data.error as MediaWikiApiErrorBody;
+          if (err.code === "maxlag") {
+            lastError = new MediaWikiApiError(err.code, err.info, err);
+            if (attempt < maxRetries) {
+              const delayMs = this.computeRetryDelay({
+                attempt,
+                reason: "maxlag",
+                retryAfterHeader: undefined,
+                startedAt,
+                totalDeadlineMs,
+              });
+              if (delayMs > 0) {
+                await sleep(delayMs);
+                continue;
+              }
+            }
+          }
+          throw new MediaWikiApiError(err.code, err.info, err);
+        }
+
+        const result: ApiResult = { data };
+        if (truncated !== undefined) result.truncated = truncated;
+        if (fullSize !== undefined) result.fullSize = fullSize;
+        return result;
+      } catch (err) {
+        clearTimeout(timer);
+        lastError = err;
+
+        if (err instanceof Error && err.name === "AbortError") {
+          if (attempt < maxRetries) {
+            const delayMs = this.computeRetryDelay({
+              attempt,
+              reason: "timeout",
+              retryAfterHeader: undefined,
+              startedAt,
+              totalDeadlineMs,
+            });
+            if (delayMs > 0) {
+              await sleep(delayMs);
+              continue;
+            }
+          }
+          throw new MediaWikiApiError(
+            "timeout",
+            `Request timed out after ${timeoutMs}ms`,
+          );
+        }
+
+        if (err instanceof Error && isNetworkError(err)) {
+          if (attempt < maxRetries) {
+            const delayMs = this.computeRetryDelay({
+              attempt,
+              reason: "network",
+              retryAfterHeader: undefined,
+              startedAt,
+              totalDeadlineMs,
+            });
+            if (delayMs > 0) {
+              await sleep(delayMs);
+              continue;
+            }
+          }
+        }
+
+        // Non-retryable error — surface it immediately.
+        throw err;
+      }
+    }
+
+    throw this.toError(lastError, "Request failed after retries");
+  }
+
+  private computeRetryDelay(opts: {
+    attempt: number;
+    reason: "ratelimited" | "server_error" | "maxlag" | "timeout" | "network";
+    retryAfterHeader: string | undefined;
+    startedAt: number;
+    totalDeadlineMs: number;
+  }): number {
+    const remainingMs = opts.totalDeadlineMs - (Date.now() - opts.startedAt);
+    if (remainingMs <= 0) return 0;
+
+    let baseMs: number;
+    if (opts.reason === "ratelimited" && opts.retryAfterHeader) {
+      const seconds = parseInt(opts.retryAfterHeader, 10);
+      if (!Number.isNaN(seconds) && seconds > 0) {
+        baseMs = seconds * 1000;
+        return Math.min(baseMs, remainingMs);
+      }
+    }
+
+    if (opts.reason === "maxlag") {
+      baseMs = 5000;
+    } else {
+      baseMs = 1000 * 2 ** opts.attempt;
+    }
+
+    return Math.min(baseMs, remainingMs);
+  }
+
+  private toError(lastError: unknown, fallback: string): Error {
+    if (lastError instanceof Error) return lastError;
+    return new MediaWikiApiError("request_failed", fallback);
+  }
+
+  private async readJsonResponse(
+    res: Response,
+    maxBytes: number,
+  ): Promise<{ data: Record<string, unknown>; truncated?: boolean; fullSize?: number }> {
+    const contentLengthHeader = res.headers.get("content-length");
+    const contentLength = contentLengthHeader
+      ? parseInt(contentLengthHeader, 10)
+      : undefined;
+
+    const reader = res.body?.getReader();
+    let text = "";
+    let bytesRead = 0;
+    let truncated = false;
+
+    if (reader) {
+      const decoder = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+
+        bytesRead += value.length;
+
+        if (truncated) {
+          // We already crossed the cap; just count bytes so we can report size.
+          continue;
+        }
+
+        if (bytesRead > maxBytes) {
+          truncated = true;
+          continue;
+        }
+
+        text += decoder.decode(value, { stream: true });
+      }
+      if (!truncated) {
+        text += decoder.decode(); // flush remaining bytes
+      }
+    } else {
+      const fallback = await res.text();
+      if (fallback.length > maxBytes) {
+        return {
+          data: { truncated: true },
+          truncated: true,
+          fullSize: contentLength ?? fallback.length,
+        };
+      }
+      text = fallback;
+    }
+
+    if (truncated) {
+      return {
+        data: { truncated: true, fullSize: contentLength ?? bytesRead },
+        truncated: true,
+        fullSize: contentLength ?? bytesRead,
+      };
+    }
+
     try {
-      data = JSON.parse(text) as Record<string, unknown>;
+      const data = JSON.parse(text) as Record<string, unknown>;
+      return { data };
     } catch {
       throw new MediaWikiApiError(
         "invalid_json",
         `Action API returned non-JSON (HTTP ${res.status}): ${text.slice(0, 200)}`,
       );
     }
-
-    if (data.error) {
-      const err = data.error as MediaWikiApiErrorBody;
-      throw new MediaWikiApiError(err.code, err.info, err);
-    }
-
-    return data;
   }
 
   async login(): Promise<void> {
@@ -203,7 +433,7 @@ export class MediaWikiClient {
       action: "login",
       lgname: this.config.username,
       lgpassword: this.config.password,
-    })) as { login?: { result: string; token?: string; reason?: string } };
+    })).data as { login?: { result: string; token?: string; reason?: string } };
 
     if (!step1.login) {
       throw new MediaWikiApiError("login_failed", "Login response missing login object");
@@ -215,7 +445,7 @@ export class MediaWikiClient {
         lgname: this.config.username,
         lgpassword: this.config.password,
         lgtoken: step1.login.token ?? "",
-      })) as { login?: { result: string; reason?: string } };
+      })).data as { login?: { result: string; reason?: string } };
 
       if (step2.login?.result !== "Success") {
         throw new MediaWikiApiError(
@@ -234,12 +464,12 @@ export class MediaWikiClient {
     log.info("MediaWiki login successful");
   }
 
-  async getCsrfToken(): Promise<string> {
+  private async fetchCsrfToken(): Promise<string> {
     const data = (await this.request({
       action: "query",
       meta: "tokens",
       type: "csrf",
-    })) as { query?: { tokens?: { csrftoken?: string } } };
+    })).data as { query?: { tokens?: { csrftoken?: string } } };
 
     const token = data.query?.tokens?.csrftoken;
     if (!token || token === "+\\") {
@@ -248,9 +478,77 @@ export class MediaWikiClient {
     return token;
   }
 
+  async getCsrfToken(): Promise<string> {
+    if (
+      this.csrfToken &&
+      Date.now() - this.csrfToken.fetchedAt < CSRF_TOKEN_TTL_MS
+    ) {
+      return this.csrfToken.value;
+    }
+    const value = await this.fetchCsrfToken();
+    this.csrfToken = { value, fetchedAt: Date.now() };
+    return value;
+  }
+
+  invalidateCsrfToken(): void {
+    this.csrfToken = undefined;
+  }
+
+  /**
+   * Execute a write action with automatic CSRF token refresh.
+   *
+   * If the API rejects the token with `badtoken`, the cache is invalidated,
+   * a fresh token is fetched, and the write is retried exactly once.
+   * Genuine auth failures fail fast after the single retry.
+   */
+  async executeWrite<T>(
+    action: string,
+    params: Record<string, string>,
+    buildResult: (data: Record<string, unknown>) => T,
+  ): Promise<T> {
+    await this.login();
+    let token = await this.getCsrfToken();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const data = await this.apiRequestData({ ...params, token });
+        return buildResult(data);
+      } catch (err) {
+        if (err instanceof MediaWikiApiError && err.code === "badtoken") {
+          if (attempt === 0) {
+            this.invalidateCsrfToken();
+            token = await this.getCsrfToken();
+            continue;
+          }
+          throw new MediaWikiApiError(
+            "badtoken",
+            `${action}: CSRF token rejected after one refresh`,
+          );
+        }
+        throw err;
+      }
+    }
+
+    throw new MediaWikiApiError(
+      "badtoken",
+      `${action}: CSRF token rejected after one refresh`,
+    );
+  }
+
   /** Execute an Action API request without authenticating first. */
-  async apiRequest(params: Record<string, string>): Promise<unknown> {
-    return this.request(params);
+  async apiRequest(
+    params: Record<string, string>,
+    opts?: ApiRequestOptions,
+  ): Promise<unknown> {
+    return (await this.request(params, opts)).data;
+  }
+
+  /** Execute an Action API request and return the parsed JSON body. */
+  async apiRequestData(
+    params: Record<string, string>,
+    opts?: ApiRequestOptions,
+  ): Promise<Record<string, unknown>> {
+    return (await this.request(params, opts)).data;
   }
 
   /** Fetch a raw URL, carrying the bot session cookies. */
@@ -289,7 +587,7 @@ export async function searchPages(
     await client.login();
   }
 
-  const data = (await client.apiRequest({
+  const data = (await client.apiRequestData({
     action: "query",
     list: "search",
     srsearch: query,
@@ -326,7 +624,7 @@ export async function readPage(title: string): Promise<Page> {
   // original title if the siteinfo query fails.
   const resolvedTitle = await client.resolveNamespace(title);
 
-  const parseData = (await client.apiRequest({
+  const parseData = (await client.apiRequestData({
     action: "parse",
     page: resolvedTitle,
     prop: "text|wikitext|properties|displaytitle",
@@ -357,7 +655,7 @@ export async function readPage(title: string): Promise<Page> {
   let finalWikitext = wikitext;
   if (finalWikitext === undefined) {
     try {
-      const revData = (await client.apiRequest({
+      const revData = (await client.apiRequestData({
         action: "query",
         prop: "revisions",
         titles: resolvedTitle,
@@ -411,20 +709,16 @@ export async function editPage(
   log.info("editing page");
 
   const client = getClient();
-  await client.login();
-  const token = await client.getCsrfToken();
-
   const params: Record<string, string> = {
     action: "edit",
     title,
     text: content,
-    token,
   };
   if (summary) params.summary = summary;
   if (minor) params.minor = "1";
   if (bot) params.bot = "1";
 
-  const data = (await client.apiRequest(params)) as {
+  const data = await client.executeWrite("edit", params, (d) => d as {
     edit?: {
       result: string;
       pageid?: number;
@@ -434,7 +728,7 @@ export async function editPage(
       newtimestamp?: string;
       info?: string;
     };
-  };
+  });
 
   const edit = data.edit;
   if (!edit || edit.result !== "Success") {
@@ -466,20 +760,13 @@ export async function deletePage(title: string): Promise<MutationResponse> {
   log.info("deleting page");
 
   const client = getClient();
-  await client.login();
-  const token = await client.getCsrfToken();
-
-  const data = (await client.apiRequest({
-    action: "delete",
-    title,
-    token,
-  })) as {
+  const data = await client.executeWrite("delete", { action: "delete", title }, (d) => d as {
     delete?: {
       title?: string;
       pageid?: number;
       logid?: number;
     };
-  };
+  });
 
   const del = data.delete;
   if (!del) {
@@ -507,24 +794,20 @@ export async function movePage(
   log.info("moving page");
 
   const client = getClient();
-  await client.login();
-  const token = await client.getCsrfToken();
-
   const params: Record<string, string> = {
     action: "move",
     from: fromTitle,
     to: toTitle,
-    token,
   };
   if (reason) params.reason = reason;
 
-  const data = (await client.apiRequest(params)) as {
+  const data = await client.executeWrite("move", params, (d) => d as {
     move?: {
       from?: string;
       to?: string;
       reason?: string;
     };
-  };
+  });
 
   const move = data.move;
   if (!move) {

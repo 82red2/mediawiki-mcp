@@ -1,0 +1,355 @@
+import { describe, it, expect } from "vitest";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
+
+import { MediaWikiClient } from "./mediawiki.js";
+
+// getLogger calls getConfig, which needs a minimal environment even though the
+// tests instantiate MediaWikiClient directly with mock endpoints.
+process.env.MEDIAWIKI_URL ??= "http://localhost";
+process.env.READ_ONLY ??= "true";
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let chunks = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => {
+      chunks += chunk;
+    });
+    req.on("end", () => resolve(chunks));
+    req.on("error", reject);
+  });
+}
+
+interface MockServer {
+  url: string;
+  close: () => Promise<void>;
+  requests: { pathname: string; body: URLSearchParams; headers: IncomingMessage["headers"] }[];
+}
+
+function startServer(
+  handler: (req: IncomingMessage, res: ServerResponse, body: URLSearchParams) => void | Promise<void>,
+): Promise<MockServer> {
+  const sockets = new Set<Socket>();
+  const requests: MockServer["requests"] = [];
+
+  const server = createServer(async (req, res) => {
+    const chunks = await readBody(req);
+    const body = new URLSearchParams(chunks);
+    requests.push({ pathname: req.url ?? "", body, headers: req.headers });
+
+    // Force Connection: close on every response so Node's fetch agent does not
+    // sit on a pooled connection for multiple seconds between retries.
+    const originalWriteHead = res.writeHead.bind(res);
+    res.writeHead = (...args: unknown[]) => {
+      const statusCode = args[0] as number;
+      let headers: Record<string, number | string | string[]> | undefined;
+
+      // Common signatures: (status, headers) or (status, message, headers).
+      if (args.length >= 3) {
+        const last = args[args.length - 1];
+        if (typeof last === "object" && last !== null) {
+          headers = { ...(last as Record<string, number | string | string[]>), Connection: "close" };
+        }
+      } else if (args.length === 2) {
+        const second = args[1];
+        if (typeof second === "object" && second !== null) {
+          headers = { ...(second as Record<string, number | string | string[]>), Connection: "close" };
+        }
+      }
+
+      return originalWriteHead(statusCode, headers ?? { Connection: "close" });
+    };
+
+    await handler(req, res, body);
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  return new Promise((resolve, reject) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          requests,
+          close: () =>
+            new Promise<void>((res) => {
+              for (const socket of sockets) {
+                socket.destroy();
+              }
+              server.close(() => res());
+            }),
+        });
+      } else {
+        reject(new Error("Could not get server address"));
+      }
+    });
+    server.on("error", reject);
+  });
+}
+
+function defaultJsonHeaders(): Record<string, string> {
+  return { "Content-Type": "application/json" };
+}
+
+function makeClient(mock: MockServer, overrides?: Partial<ConstructorParameters<typeof MediaWikiClient>[0]>): MediaWikiClient {
+  return new MediaWikiClient({
+    url: mock.url,
+    apiEndpoint: `${mock.url}/api.php`,
+    username: "bot",
+    password: "secret",
+    httpTimeoutMs: 5000,
+    ...overrides,
+  });
+}
+
+describe("MediaWikiClient hardened request wrapper", () => {
+  it("returns parsed JSON on a successful request", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      expect(body.get("format")).toBe("json");
+      expect(body.get("maxlag")).toBe("5");
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({ query: { search: [] } }));
+    });
+    const client = makeClient(mock);
+
+    const data = await client.apiRequestData({ action: "query", list: "search" });
+    expect(data).toEqual({ query: { search: [] } });
+
+    await mock.close();
+  });
+
+  it("throws a timeout error when the server is too slow", async () => {
+    const mock = await startServer(async (_req, res) => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock, { httpTimeoutMs: 100 });
+
+    await expect(client.apiRequestData({ action: "query" })).rejects.toThrow(
+      /timed out/,
+    );
+
+    await mock.close();
+  });
+
+  it("retries on 5xx and eventually succeeds", async () => {
+    let count = 0;
+    const mock = await startServer(async (_req, res) => {
+      count++;
+      if (count < 3) {
+        res.writeHead(500);
+        res.end("Internal Server Error");
+        return;
+      }
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const client = makeClient(mock);
+
+    const data = await client.apiRequestData({ action: "query" });
+    expect(data).toEqual({ ok: true });
+    expect(count).toBe(3);
+    expect(mock.requests.length).toBe(3);
+
+    await mock.close();
+  });
+
+  it("honors Retry-After on 429", async () => {
+    let count = 0;
+    const mock = await startServer(async (_req, res) => {
+      count++;
+      if (count === 1) {
+        res.writeHead(429, { "Retry-After": "1", "Content-Type": "text/plain" });
+        res.end("Rate limited");
+        return;
+      }
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const client = makeClient(mock);
+
+    const start = Date.now();
+    const data = await client.apiRequestData({ action: "query" });
+    const elapsed = Date.now() - start;
+
+    expect(data).toEqual({ ok: true });
+    expect(count).toBe(2);
+    expect(elapsed).toBeGreaterThanOrEqual(900);
+
+    await mock.close();
+  });
+
+  it(
+    "retries on maxlag API errors",
+    async () => {
+      let count = 0;
+      const mock = await startServer(async (_req, res) => {
+        count++;
+        res.writeHead(200, defaultJsonHeaders());
+        if (count === 1) {
+          res.end(JSON.stringify({ error: { code: "maxlag", info: "Server lag" } }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true }));
+      });
+      const client = makeClient(mock);
+
+      const data = await client.apiRequestData({ action: "query" });
+      expect(data).toEqual({ ok: true });
+      expect(count).toBe(2);
+
+      await mock.close();
+    },
+    10000,
+  );
+
+  it("truncates responses larger than maxBytes", async () => {
+    const body = JSON.stringify({ huge: "x".repeat(2000) });
+    const mock = await startServer(async (_req, res) => {
+      res.writeHead(200, { "Content-Length": String(body.length), ...defaultJsonHeaders() });
+      res.end(body);
+    });
+    const client = makeClient(mock);
+
+    const result = await client.apiRequest(
+      { action: "query" },
+      { maxBytes: 100 },
+    );
+    expect(result).toMatchObject({ truncated: true, fullSize: body.length });
+
+    await mock.close();
+  });
+
+  it("respects retries=0 to disable retrying", async () => {
+    let count = 0;
+    const mock = await startServer(async (_req, res) => {
+      count++;
+      res.writeHead(500);
+      res.end("err");
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.apiRequestData({ action: "query" }, { retries: 0 }),
+    ).rejects.toThrow(/HTTP 500|http_error/);
+    expect(count).toBe(1);
+
+    await mock.close();
+  });
+});
+
+describe("MediaWikiClient CSRF token auto-refresh", () => {
+  function tokenServer(
+    onEdit: (token: string, requestIndex: number) => Record<string, unknown>,
+  ): Promise<MockServer> {
+    let editCount = 0;
+    let tokenCount = 0;
+    return startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+
+      const action = body.get("action");
+      if (action === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        tokenCount++;
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: `token-${tokenCount}` } } }));
+        return;
+      }
+      if (action === "edit") {
+        editCount++;
+        const token = body.get("token") ?? "unknown";
+        res.end(JSON.stringify(onEdit(token, editCount)));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+  }
+
+  it("refreshes the CSRF token and retries once on badtoken", async () => {
+    const mock = await tokenServer((token, _index) => {
+      if (token === "token-1") {
+        return { error: { code: "badtoken", info: "Bad token" } };
+      }
+      return { edit: { result: "Success", pageid: 42, title: "Test" } };
+    });
+    const client = makeClient(mock);
+
+    const result = await client.executeWrite(
+      "edit",
+      { action: "edit", title: "Test", text: "hello" },
+      (d) =>
+        d as {
+          edit?: { result: string; pageid?: number; title?: string };
+        },
+    );
+
+    expect(result.edit?.result).toBe("Success");
+    // login + initial token + failed edit + refresh token + successful edit
+    expect(mock.requests.length).toBe(5);
+
+    await mock.close();
+  });
+
+  it("fails fast after one CSRF token refresh", async () => {
+    let tokenRequests = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const action = body.get("action");
+      if (action === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        tokenRequests++;
+        res.end(
+          JSON.stringify({
+            query: { tokens: { csrftoken: `token-${tokenRequests}` } },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ error: { code: "badtoken", info: "Bad token" } }));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeWrite("edit", { action: "edit", title: "Test", text: "hello" }, (d) => d),
+    ).rejects.toThrow(/CSRF token rejected after one refresh/);
+    expect(tokenRequests).toBe(2); // initial fetch + refresh
+
+    await mock.close();
+  });
+
+  it("does not retry non-badtoken API errors", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const action = body.get("action");
+      if (action === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      res.end(JSON.stringify({ error: { code: "protectedpage", info: "Protected" } }));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeWrite("edit", { action: "edit", title: "Test", text: "hello" }, (d) => d),
+    ).rejects.toThrow(/protectedpage/);
+    // login + token + single edit attempt
+    expect(mock.requests.length).toBe(3);
+
+    await mock.close();
+  });
+});

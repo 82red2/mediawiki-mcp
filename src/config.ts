@@ -47,6 +47,16 @@ const configSchema = z
       .enum(["true", "false", "1", "0"])
       .default("false")
       .transform((v) => v === "true" || v === "1"),
+
+    MEDIAWIKI_HTTP_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(1000)
+      .max(300000)
+      .default(30000)
+      .describe(
+        "Per-request HTTP timeout in milliseconds for MediaWiki API calls (default: 30000)",
+      ),
   })
   .refine(
     (data) =>
@@ -72,6 +82,8 @@ export interface MediaWikiConfig {
   username?: string | undefined;
   /** Bot password for authenticated write operations */
   password?: string | undefined;
+  /** Per-request HTTP timeout in milliseconds for MediaWiki API calls */
+  httpTimeoutMs: number;
 }
 
 export interface ServerConfig {
@@ -110,6 +122,7 @@ function loadConfig(): AppConfig {
       apiEndpoint: `${env.MEDIAWIKI_URL}${env.MEDIAWIKI_API_PATH}`,
       username: env.MEDIAWIKI_USERNAME,
       password: env.MEDIAWIKI_PASSWORD,
+      httpTimeoutMs: env.MEDIAWIKI_HTTP_TIMEOUT_MS,
     },
     server: {
       mode,
