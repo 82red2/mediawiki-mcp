@@ -860,18 +860,25 @@ export async function previewEditPage(
 /**
  * Delete a page by title using the Action API (action=delete).
  */
-export async function deletePage(title: string): Promise<MutationResponse> {
+export async function deletePage(
+  title: string,
+  reason: string,
+  client: MediaWikiClient = getClient(),
+): Promise<MutationResponse> {
   const log = getLogger().child({ operation: "deletePage", title });
   log.info("deleting page");
 
-  const client = getClient();
-  const data = await client.executeWrite("delete", { action: "delete", title }, (d) => d as {
-    delete?: {
-      title?: string;
-      pageid?: number;
-      logid?: number;
-    };
-  });
+  const data = await client.executeWrite(
+    "delete",
+    { action: "delete", title, reason },
+    (d) => d as {
+      delete?: {
+        title?: string;
+        pageid?: number;
+        logid?: number;
+      };
+    },
+  );
 
   const del = data.delete;
   if (!del) {
@@ -894,11 +901,11 @@ export async function movePage(
   fromTitle: string,
   toTitle: string,
   reason?: string,
+  client: MediaWikiClient = getClient(),
 ): Promise<MutationResponse> {
   const log = getLogger().child({ operation: "movePage", fromTitle, toTitle });
   log.info("moving page");
 
-  const client = getClient();
   const params: Record<string, string> = {
     action: "move",
     from: fromTitle,

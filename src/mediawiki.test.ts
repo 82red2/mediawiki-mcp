@@ -2,8 +2,21 @@ import { describe, it, expect } from "vitest";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
-import { MediaWikiClient, MediaWikiApiError, previewEditPage } from "./mediawiki.js";
-import { mapCode, toToolError } from "./server.js";
+import {
+  MediaWikiClient,
+  MediaWikiApiError,
+  deletePage,
+  editPage,
+  movePage,
+  previewEditPage,
+} from "./mediawiki.js";
+import {
+  deletePageSchema,
+  editPageSchema,
+  mapCode,
+  movePageSchema,
+  toToolError,
+} from "./server.js";
 
 // getLogger calls getConfig, which needs a minimal environment even though the
 // tests instantiate MediaWikiClient directly with mock endpoints.
@@ -520,5 +533,93 @@ describe("structured error payloads", () => {
     const payload = parseError(result);
     expect(payload.error.code).toBe("internal");
     expect(payload.error.message).toBe("Unknown error");
+  });
+});
+
+describe("write tools forward summary/reason to the API", () => {
+  function writeServer(
+    action: string,
+    response: Record<string, unknown>,
+  ): Promise<MockServer> {
+    return startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === action) {
+        res.end(JSON.stringify(response));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+  }
+
+  it("editPage forwards the summary", async () => {
+    const mock = await writeServer("edit", {
+      edit: { result: "Success", pageid: 1, title: "Test" },
+    });
+    const client = makeClient(mock);
+
+    await editPage("Test", "hello", "my summary", false, true, client);
+
+    const editReq = mock.requests.find((r) => r.body.get("action") === "edit");
+    expect(editReq?.body.get("summary")).toBe("my summary");
+
+    await mock.close();
+  });
+
+  it("deletePage forwards the reason", async () => {
+    const mock = await writeServer("delete", {
+      delete: { title: "Test", pageid: 1, logid: 1 },
+    });
+    const client = makeClient(mock);
+
+    await deletePage("Test", "my reason", client);
+
+    const delReq = mock.requests.find((r) => r.body.get("action") === "delete");
+    expect(delReq?.body.get("reason")).toBe("my reason");
+
+    await mock.close();
+  });
+
+  it("movePage forwards the reason", async () => {
+    const mock = await writeServer("move", {
+      move: { from: "A", to: "B", reason: "my reason" },
+    });
+    const client = makeClient(mock);
+
+    await movePage("A", "B", "my reason", client);
+
+    const moveReq = mock.requests.find((r) => r.body.get("action") === "move");
+    expect(moveReq?.body.get("reason")).toBe("my reason");
+
+    await mock.close();
+  });
+});
+
+describe("mandatory summary/reason schemas", () => {
+  it("edit-page requires summary", () => {
+    expect(editPageSchema.safeParse({ title: "T", content: "C" }).success).toBe(false);
+    expect(
+      editPageSchema.safeParse({ title: "T", content: "C", summary: "s" }).success,
+    ).toBe(true);
+  });
+
+  it("delete-page requires reason", () => {
+    expect(deletePageSchema.safeParse({ title: "T" }).success).toBe(false);
+    expect(deletePageSchema.safeParse({ title: "T", reason: "r" }).success).toBe(true);
+  });
+
+  it("move-page requires reason", () => {
+    expect(movePageSchema.safeParse({ fromTitle: "A", toTitle: "B" }).success).toBe(false);
+    expect(
+      movePageSchema.safeParse({ fromTitle: "A", toTitle: "B", reason: "r" }).success,
+    ).toBe(true);
   });
 });

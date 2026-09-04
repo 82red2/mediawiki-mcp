@@ -214,35 +214,36 @@ Read a single wiki page by title. Returns the page title, page ID, rendered HTML
 
 ### edit-page
 
-Create or edit a wiki page by title. Destructive. By default runs in **dry-run** mode — previews the target page, size delta, and added/removed line counts without editing. Set `confirm=true` to actually edit or create the page.
+Create or edit a wiki page by title. Destructive. By default runs in **dry-run** mode — previews the target page, size delta, and added/removed line counts without editing. Set `confirm=true` to actually edit or create the page. `summary` is required.
 
 | Parameter | Type    | Required | Description                                                            |
 | --------- | ------- | -------- | ---------------------------------------------------------------------- |
 | `title`   | string  | Yes      | The page title                                                         |
 | `content` | string  | Yes      | The new page content (wikitext)                                        |
-| `summary` | string  | No       | Edit summary shown in the page history                                 |
+| `summary` | string  | Yes      | Edit summary shown in the page history (required)                       |
 | `minor`   | boolean | No       | Mark as a minor edit (default: false)                                  |
 | `bot`     | boolean | No       | Mark as a bot edit (default: true)                                     |
 | `confirm` | boolean | No       | `true` to edit/create; omit/`false` for a dry-run preview only (default) |
 
 ### delete-page
 
-Delete a wiki page by title. Destructive. By default runs in **dry-run** mode — fetches the page and returns a preview without deleting. Set `confirm=true` to actually delete the page.
+Delete a wiki page by title. Destructive. By default runs in **dry-run** mode — fetches the page and returns a preview without deleting. Set `confirm=true` to actually delete the page. `reason` is required.
 
 | Parameter | Type    | Required | Description                                                            |
 | --------- | ------- | -------- | ---------------------------------------------------------------------- |
 | `title`   | string  | Yes      | The title of the page to delete                                        |
+| `reason`  | string  | Yes      | Reason for the deletion (required)                                     |
 | `confirm` | boolean | No       | `true` to delete; omit/`false` for a dry-run preview only (default) |
 
 ### move-page
 
-Move/rename a wiki page from one title to another. Destructive. By default runs in **dry-run** mode — previews the source page without moving. Set `confirm=true` to actually move the page.
+Move/rename a wiki page from one title to another. Destructive. By default runs in **dry-run** mode — previews the source page without moving. Set `confirm=true` to actually move the page. `reason` is required.
 
 | Parameter   | Type    | Required | Description                                                            |
 | ----------- | ------- | -------- | ---------------------------------------------------------------------- |
 | `fromTitle` | string  | Yes      | The current page title                                                 |
 | `toTitle`   | string  | Yes      | The new page title                                                     |
-| `reason`    | string  | No       | Reason for the move                                                    |
+| `reason`    | string  | Yes      | Reason for the move (required)                                         |
 | `confirm`   | boolean | No       | `true` to move; omit/`false` for a dry-run preview only (default)   |
 
 ## Error handling
@@ -268,6 +269,8 @@ Every tool returns failures in the same machine-actionable JSON shape with `isEr
 | `details` | Optional machine-actionable context (e.g. `{ title }`, `{ fullSize }`)       |
 
 The fixed vocabulary: `not-found`, `permission-denied`, `badtoken`, `ratelimited`, `timeout`, `api-error`, `invalid-input`, `missing-required-field`, `internal`. MediaWiki API error codes such as `missingtitle`, `protectedpage`, or `badtoken` are mapped onto the vocabulary where a match exists; unknown codes fall back to `api-error`. No raw exceptions escape the tool boundary.
+
+Required parameters are enforced by the tool input schema. A call that omits a required field (e.g. `summary` on `edit-page`, or `reason` on `delete-page`/`move-page`) is rejected by the MCP protocol with an `Invalid params` error naming the missing field before the tool handler runs.
 
 ## Development
 

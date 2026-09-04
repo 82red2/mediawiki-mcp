@@ -217,6 +217,30 @@ function registerReadPage(server: McpServer): void {
 }
 
 /** Register the edit-page tool (create or modify a page). */
+/** Input schema for edit-page. Exported for tests. */
+export const editPageSchema = z.object({
+  title: z.string().min(1).describe("The page title"),
+  content: z.string().min(1).describe("The new page content (wikitext)"),
+  summary: z
+    .string()
+    .min(1)
+    .describe("Edit summary shown in the page history (required)"),
+  minor: z
+    .boolean()
+    .optional()
+    .describe("Mark as a minor edit (default: false)"),
+  bot: z
+    .boolean()
+    .optional()
+    .describe("Mark as a bot edit (default: true)"),
+  confirm: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set to true to actually edit. Omit/false = dry-run preview only (default).",
+    ),
+});
+
 function registerEditPage(server: McpServer): void {
   server.registerTool(
     "edit-page",
@@ -224,29 +248,9 @@ function registerEditPage(server: McpServer): void {
       description:
         "Create or edit a wiki page by title. Destructive. By default runs in " +
         "dry-run mode — previews the target page and proposed diff without " +
-        "editing. Set confirm=true to actually edit or create the page.",
-      inputSchema: z.object({
-        title: z.string().min(1).describe("The page title"),
-        content: z.string().min(1).describe("The new page content (wikitext)"),
-        summary: z
-          .string()
-          .optional()
-          .describe("Edit summary shown in the page history"),
-        minor: z
-          .boolean()
-          .optional()
-          .describe("Mark as a minor edit (default: false)"),
-        bot: z
-          .boolean()
-          .optional()
-          .describe("Mark as a bot edit (default: true)"),
-        confirm: z
-          .boolean()
-          .optional()
-          .describe(
-            "Set to true to actually edit. Omit/false = dry-run preview only (default).",
-          ),
-      }),
+        "editing. Set confirm=true to actually edit or create the page. " +
+        "summary is required.",
+      inputSchema: editPageSchema,
       annotations: {
         destructiveHint: true,
       },
@@ -287,6 +291,21 @@ function registerEditPage(server: McpServer): void {
   );
 }
 
+/** Input schema for delete-page. Exported for tests. */
+export const deletePageSchema = z.object({
+  title: z.string().min(1).describe("The title of the page to delete"),
+  reason: z
+    .string()
+    .min(1)
+    .describe("Reason for the deletion (required)"),
+  confirm: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set to true to actually delete. Omit/false = dry-run preview only (default).",
+    ),
+});
+
 /** Register the delete-page tool (delete a page, with dry-run/confirm). */
 function registerDeletePage(server: McpServer): void {
   server.registerTool(
@@ -295,21 +314,13 @@ function registerDeletePage(server: McpServer): void {
       description:
         "Delete a wiki page by title. Destructive. By default runs in dry-run " +
         "mode — fetches the page and returns a preview without deleting. " +
-        "Set confirm=true to actually delete the page.",
-      inputSchema: z.object({
-        title: z.string().min(1).describe("The title of the page to delete"),
-        confirm: z
-          .boolean()
-          .optional()
-          .describe(
-            "Set to true to actually delete. Omit/false = dry-run preview only (default).",
-          ),
-      }),
+        "Set confirm=true to actually delete the page. reason is required.",
+      inputSchema: deletePageSchema,
       annotations: {
         destructiveHint: true,
       },
     },
-    async ({ title, confirm }) => {
+    async ({ title, reason, confirm }) => {
       try {
         if (!confirm) {
           const page = await readPage(title);
@@ -321,6 +332,7 @@ function registerDeletePage(server: McpServer): void {
                   {
                     dryRun: true,
                     wouldDelete: true,
+                    reason,
                     page: {
                       title: page.title,
                       pageId: page.pageId,
@@ -337,7 +349,7 @@ function registerDeletePage(server: McpServer): void {
           };
         }
 
-        const result = await deletePage(title);
+        const result = await deletePage(title, reason);
         if (!result.success) {
           return toToolError(
             new MediaWikiApiError("delete_failed", "Delete failed"),
@@ -359,6 +371,19 @@ function registerDeletePage(server: McpServer): void {
   );
 }
 
+/** Input schema for move-page. Exported for tests. */
+export const movePageSchema = z.object({
+  fromTitle: z.string().min(1).describe("The current page title"),
+  toTitle: z.string().min(1).describe("The new page title"),
+  reason: z.string().min(1).describe("Reason for the move (required)"),
+  confirm: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set to true to actually move. Omit/false = dry-run preview only (default).",
+    ),
+});
+
 /** Register the move-page tool (move/rename a page, with dry-run/confirm). */
 function registerMovePage(server: McpServer): void {
   server.registerTool(
@@ -367,18 +392,8 @@ function registerMovePage(server: McpServer): void {
       description:
         "Move/rename a wiki page from one title to another. Destructive. " +
         "By default runs in dry-run mode — previews the source page without " +
-        "moving. Set confirm=true to actually move the page.",
-      inputSchema: z.object({
-        fromTitle: z.string().min(1).describe("The current page title"),
-        toTitle: z.string().min(1).describe("The new page title"),
-        reason: z.string().optional().describe("Reason for the move"),
-        confirm: z
-          .boolean()
-          .optional()
-          .describe(
-            "Set to true to actually move. Omit/false = dry-run preview only (default).",
-          ),
-      }),
+        "moving. Set confirm=true to actually move the page. reason is required.",
+      inputSchema: movePageSchema,
       annotations: {
         destructiveHint: true,
       },

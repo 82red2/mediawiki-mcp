@@ -268,7 +268,7 @@ Example prompt:
 - **Parameters**:
   - `title` (string, required)
   - `content` (string, required) — wikitext
-  - `summary` (string, optional) — edit summary
+  - `summary` (string, required) — edit summary
   - `minor` (boolean, optional) — mark as minor edit, default false
   - `bot` (boolean, optional) — mark as bot edit, default true
 
@@ -283,6 +283,7 @@ If the page already exists, the tool updates it.
 - **Tool**: `delete-page`
 - **Parameters**:
   - `title` (string, required)
+  - `reason` (string, required) — reason for the deletion
   - `confirm` (boolean, optional) — default false; set to true to actually delete
 
 The tool always previews the page first when `confirm` is omitted or false.
@@ -297,7 +298,7 @@ Example prompt:
 - **Parameters**:
   - `fromTitle` (string, required)
   - `toTitle` (string, required)
-  - `reason` (string, optional)
+  - `reason` (string, required) — reason for the move
   - `confirm` (boolean, optional) — default false; set to true to actually move
 
 Example prompt:
