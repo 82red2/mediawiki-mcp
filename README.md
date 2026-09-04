@@ -245,6 +245,30 @@ Move/rename a wiki page from one title to another. Destructive. By default runs 
 | `reason`    | string  | No       | Reason for the move                                                    |
 | `confirm`   | boolean | No       | `true` to move; omit/`false` for a dry-run preview only (default)   |
 
+## Error handling
+
+Every tool returns failures in the same machine-actionable JSON shape with `isError: true`:
+
+```json
+{
+  "error": {
+    "code": "not-found",
+    "action": "read-page",
+    "message": "MediaWiki API error missingtitle: Page does not exist",
+    "details": { "title": "Foo" }
+  }
+}
+```
+
+| Field     | Description                                                                 |
+| --------- | --------------------------------------------------------------------------- |
+| `code`    | Fixed vocabulary code, or a MediaWiki API error code passed through         |
+| `action`  | Name of the tool that failed                                                |
+| `message` | Human-readable error message                                                |
+| `details` | Optional machine-actionable context (e.g. `{ title }`, `{ fullSize }`)       |
+
+The fixed vocabulary: `not-found`, `permission-denied`, `badtoken`, `ratelimited`, `timeout`, `api-error`, `invalid-input`, `missing-required-field`, `internal`. MediaWiki API error codes such as `missingtitle`, `protectedpage`, or `badtoken` are mapped onto the vocabulary where a match exists; unknown codes fall back to `api-error`. No raw exceptions escape the tool boundary.
+
 ## Development
 
 ### Scripts

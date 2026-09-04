@@ -107,3 +107,29 @@ export interface ApiResult {
   /** Full content length when truncated (from Content-Length or bytes observed). */
   fullSize?: number;
 }
+
+/** Fixed vocabulary of error codes emitted across the tool boundary. */
+export type ToolErrorCode =
+  | "not-found"
+  | "permission-denied"
+  | "badtoken"
+  | "ratelimited"
+  | "timeout"
+  | "api-error"
+  | "invalid-input"
+  | "missing-required-field"
+  | "internal";
+
+/** Uniform error payload returned by every tool on failure (isError: true). */
+export interface ToolErrorPayload {
+  error: {
+    /** Fixed vocabulary code, or a MediaWiki API error code passed through. */
+    code: ToolErrorCode | string;
+    /** Name of the tool that failed. */
+    action: string;
+    /** Human-readable error message. */
+    message: string;
+    /** Optional machine-actionable context (e.g. { field }, { fullSize }). */
+    details?: Record<string, unknown>;
+  };
+}

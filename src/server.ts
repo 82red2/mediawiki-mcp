@@ -1,12 +1,13 @@
 // src/server.ts
 
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import * as z from "zod";
 
 import packageJson from "../package.json" with { type: "json" };
 
 import { getConfig } from "./config.js";
 import { getLogger } from "./logger.js";
+import { MediaWikiApiError } from "./mediawiki.js";
 import {
   deletePage,
   editPage,
@@ -15,6 +16,77 @@ import {
   readPage,
   searchPages,
 } from "./mediawiki.js";
+import type { ToolErrorPayload } from "./types.js";
+
+/** Map a MediaWiki API error code onto the fixed vocabulary. */
+export function mapCode(code: string): string {
+  switch (code) {
+    case "timeout":
+    case "ratelimited":
+    case "badtoken":
+    case "invalid_json":
+    case "no_credentials":
+    case "login_failed":
+    case "no_csrf_token":
+    case "request_failed":
+    case "http_error":
+    case "server_error":
+      return code;
+    case "page_not_found":
+    case "missingtitle":
+    case "nosuchpageid":
+    case "invalidtitle":
+      return "not-found";
+    case "protectedpage":
+    case "permissiondenied":
+    case "readapidenied":
+    case "writeapidenied":
+      return "permission-denied";
+    default:
+      return "api-error";
+  }
+}
+
+/**
+ * Funnel every tool failure into the uniform structured error payload.
+ * No raw exceptions escape the tool boundary.
+ */
+export function toToolError(err: unknown, action: string): CallToolResult {
+  let payload: ToolErrorPayload;
+
+  if (err instanceof MediaWikiApiError) {
+    const details = Object.keys(err.extra).length > 0 ? err.extra : undefined;
+    payload = {
+      error: {
+        code: mapCode(err.code),
+        action,
+        message: err.message,
+        ...(details !== undefined ? { details } : {}),
+      },
+    };
+  } else if (err instanceof Error) {
+    payload = {
+      error: {
+        code: "internal",
+        action,
+        message: err.message,
+      },
+    };
+  } else {
+    payload = {
+      error: {
+        code: "internal",
+        action,
+        message: "Unknown error",
+      },
+    };
+  }
+
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    isError: true,
+  };
+}
 
 /**
  * Factory that builds a fresh McpServer with all MediaWiki tools registered.
@@ -94,15 +166,19 @@ function registerSearchPages(server: McpServer): void {
       },
     },
     async ({ query, limit }) => {
-      const result = await searchPages(query, limit ?? 10);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
-      };
+      try {
+        const result = await searchPages(query, limit ?? 10);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result, null, 2),
+            },
+          ],
+        };
+      } catch (err) {
+        return toToolError(err, "search-pages");
+      }
     },
   );
 }
@@ -123,15 +199,19 @@ function registerReadPage(server: McpServer): void {
       },
     },
     async ({ title }) => {
-      const page = await readPage(title);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(page, null, 2),
-          },
-        ],
-      };
+      try {
+        const page = await readPage(title);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(page, null, 2),
+            },
+          ],
+        };
+      } catch (err) {
+        return toToolError(err, "read-page");
+      }
     },
   );
 }
@@ -172,33 +252,37 @@ function registerEditPage(server: McpServer): void {
       },
     },
     async ({ title, content, summary, minor, bot, confirm }) => {
-      if (!confirm) {
-        const preview = await previewEditPage(title, content);
+      try {
+        if (!confirm) {
+          const preview = await previewEditPage(title, content);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(preview, null, 2),
+              },
+            ],
+          };
+        }
+
+        const result = await editPage(
+          title,
+          content,
+          summary,
+          minor ?? false,
+          bot ?? true,
+        );
         return {
           content: [
             {
               type: "text",
-              text: JSON.stringify(preview, null, 2),
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };
+      } catch (err) {
+        return toToolError(err, "edit-page");
       }
-
-      const result = await editPage(
-        title,
-        content,
-        summary,
-        minor ?? false,
-        bot ?? true,
-      );
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(result, null, 2),
-          },
-        ],
-      };
     },
   );
 }
@@ -226,42 +310,51 @@ function registerDeletePage(server: McpServer): void {
       },
     },
     async ({ title, confirm }) => {
-      if (!confirm) {
-        const page = await readPage(title);
+      try {
+        if (!confirm) {
+          const page = await readPage(title);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    dryRun: true,
+                    wouldDelete: true,
+                    page: {
+                      title: page.title,
+                      pageId: page.pageId,
+                      contentModel: page.contentModel,
+                    },
+                    message:
+                      "Dry run — page was NOT deleted. Re-call with confirm=true to delete.",
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        const result = await deletePage(title);
+        if (!result.success) {
+          return toToolError(
+            new MediaWikiApiError("delete_failed", "Delete failed"),
+            "delete-page",
+          );
+        }
         return {
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  dryRun: true,
-                  wouldDelete: true,
-                  page: {
-                    title: page.title,
-                    pageId: page.pageId,
-                    contentModel: page.contentModel,
-                  },
-                  message:
-                    "Dry run — page was NOT deleted. Re-call with confirm=true to delete.",
-                },
-                null,
-                2,
-              ),
+              text: `Page '${title}' deleted successfully.`,
             },
           ],
         };
+      } catch (err) {
+        return toToolError(err, "delete-page");
       }
-
-      const result = await deletePage(title);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Page '${title}' deleted successfully.`,
-          },
-        ],
-        isError: !result.success,
-      };
     },
   );
 }
@@ -291,45 +384,54 @@ function registerMovePage(server: McpServer): void {
       },
     },
     async ({ fromTitle, toTitle, reason, confirm }) => {
-      if (!confirm) {
-        const page = await readPage(fromTitle);
+      try {
+        if (!confirm) {
+          const page = await readPage(fromTitle);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    dryRun: true,
+                    wouldMove: true,
+                    fromTitle,
+                    toTitle,
+                    reason,
+                    page: {
+                      title: page.title,
+                      pageId: page.pageId,
+                      contentModel: page.contentModel,
+                    },
+                    message:
+                      "Dry run — page was NOT moved. Re-call with confirm=true to move.",
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        const result = await movePage(fromTitle, toTitle, reason);
+        if (!result.success) {
+          return toToolError(
+            new MediaWikiApiError("move_failed", "Move failed"),
+            "move-page",
+          );
+        }
         return {
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  dryRun: true,
-                  wouldMove: true,
-                  fromTitle,
-                  toTitle,
-                  reason,
-                  page: {
-                    title: page.title,
-                    pageId: page.pageId,
-                    contentModel: page.contentModel,
-                  },
-                  message:
-                    "Dry run — page was NOT moved. Re-call with confirm=true to move.",
-                },
-                null,
-                2,
-              ),
+              text: `Page '${fromTitle}' moved to '${toTitle}' successfully.`,
             },
           ],
         };
+      } catch (err) {
+        return toToolError(err, "move-page");
       }
-
-      const result = await movePage(fromTitle, toTitle, reason);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Page '${fromTitle}' moved to '${toTitle}' successfully.`,
-          },
-        ],
-        isError: !result.success,
-      };
     },
   );
 }

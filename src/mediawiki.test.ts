@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
-import { MediaWikiClient, previewEditPage } from "./mediawiki.js";
+import { MediaWikiClient, MediaWikiApiError, previewEditPage } from "./mediawiki.js";
+import { mapCode, toToolError } from "./server.js";
 
 // getLogger calls getConfig, which needs a minimal environment even though the
 // tests instantiate MediaWikiClient directly with mock endpoints.
@@ -451,5 +452,73 @@ describe("edit-page dry-run preview", () => {
     expect(preview.exists).toBe(true);
 
     await mock.close();
+  });
+});
+
+describe("structured error payloads", () => {
+  function parseError(result: ReturnType<typeof toToolError>): {
+    error: { code: string; action: string; message: string; details?: Record<string, unknown> };
+  } {
+    expect(result.isError).toBe(true);
+    const text = result.content[0];
+    expect(text.type).toBe("text");
+    return JSON.parse((text as { type: "text"; text: string }).text);
+  }
+
+  it("maps MediaWiki API error codes onto the fixed vocabulary", () => {
+    expect(mapCode("missingtitle")).toBe("not-found");
+    expect(mapCode("page_not_found")).toBe("not-found");
+    expect(mapCode("nosuchpageid")).toBe("not-found");
+    expect(mapCode("invalidtitle")).toBe("not-found");
+    expect(mapCode("protectedpage")).toBe("permission-denied");
+    expect(mapCode("permissiondenied")).toBe("permission-denied");
+    expect(mapCode("readapidenied")).toBe("permission-denied");
+    expect(mapCode("writeapidenied")).toBe("permission-denied");
+    expect(mapCode("badtoken")).toBe("badtoken");
+    expect(mapCode("ratelimited")).toBe("ratelimited");
+    expect(mapCode("timeout")).toBe("timeout");
+    expect(mapCode("some-unknown-code")).toBe("api-error");
+  });
+
+  it("returns a structured payload for a MediaWikiApiError", () => {
+    const result = toToolError(
+      new MediaWikiApiError("missingtitle", "Page does not exist", { title: "Foo" }),
+      "read-page",
+    );
+    const payload = parseError(result);
+    expect(payload.error).toEqual({
+      code: "not-found",
+      action: "read-page",
+      message: "MediaWiki API error missingtitle: Page does not exist",
+      details: { title: "Foo" },
+    });
+  });
+
+  it("omits details when the MediaWikiApiError has no extra context", () => {
+    const result = toToolError(
+      new MediaWikiApiError("badtoken", "CSRF token rejected"),
+      "edit-page",
+    );
+    const payload = parseError(result);
+    expect(payload.error.code).toBe("badtoken");
+    expect(payload.error.action).toBe("edit-page");
+    expect(payload.error.details).toBeUndefined();
+  });
+
+  it("returns an internal error for a generic Error", () => {
+    const result = toToolError(new Error("boom"), "search-pages");
+    const payload = parseError(result);
+    expect(payload.error).toEqual({
+      code: "internal",
+      action: "search-pages",
+      message: "boom",
+    });
+  });
+
+  it("returns an internal error for a non-Error value", () => {
+    const result = toToolError("string failure", "move-page");
+    const payload = parseError(result);
+    expect(payload.error.code).toBe("internal");
+    expect(payload.error.message).toBe("Unknown error");
   });
 });
