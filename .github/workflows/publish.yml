@@ -1,5 +1,7 @@
 # Publish @82org2/mediawiki-mcp to GitHub Packages on tag push (v*).
-# Runs on the self-hosted runner only. Publish is gated on typecheck + tests + build.
+# Runs inside a Node 24 container on the self-hosted runner.
+# The runner is configured to reject jobs that do not specify a container.
+# Publish is gated on typecheck + tests + build.
 # The runner is already authenticated via user-level ~/.npmrc; NODE_AUTH_TOKEN
 # is set as a fallback (harmless if ~/.npmrc takes precedence).
 
@@ -22,6 +24,10 @@ concurrency:
 jobs:
   publish:
     runs-on: self-hosted
+
+    container:
+      image: node:24
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
