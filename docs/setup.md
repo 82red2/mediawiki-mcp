@@ -246,7 +246,8 @@ Once connected, your MCP client can call these tools:
 - **Tool**: `search-pages`
 - **Parameters**:
   - `query` (string, required) — search terms
-  - `limit` (number, optional) — max results, 1–100, default 10
+  - `limit` (number, optional) — max results to return, 1–100, default 10; fetched across pages via API continuation
+- The response includes a `pagination` field (`{ pagesFetched, exhausted, capped }`) describing how the traversal ended.
 
 Example prompt for an AI assistant:
 

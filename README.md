@@ -197,12 +197,12 @@ The server registers the following MCP tools:
 
 ### search-pages
 
-Full-text search across the wiki using the MediaWiki Action API (`list=search`). Returns matching pages with title, page ID, snippet, size, and word count.
+Full-text search across the wiki using the MediaWiki Action API (`list=search`). Returns matching pages with title, page ID, snippet, size, and word count. Results are fetched across pages via the API's `continue` mechanism, so the requested `limit` is honored even though MediaWiki clamps the per-request page size to 50 for non-bot users. The response includes a `pagination` field (`{ pagesFetched, exhausted, capped }`) describing how the traversal ended.
 
 | Parameter | Type   | Required | Description                          |
 | --------- | ------ | -------- | ------------------------------------ |
 | `query`   | string | Yes      | The search query string (min length 1) |
-| `limit`   | number | No       | Maximum number of results (1–100, default: 10) |
+| `limit`   | number | No       | Maximum number of results to return (1–100, default: 10); fetched across pages via API continuation |
 
 ### read-page
 

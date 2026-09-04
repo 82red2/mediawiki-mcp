@@ -5,12 +5,16 @@ import { getLogger } from "./logger.js";
 import type {
   ApiRequestOptions,
   ApiResult,
+  Continue,
   EditPreview,
   MediaWikiApiErrorBody,
   MediaWikiConfig,
   MutationResponse,
   Page,
+  PaginateOptions,
+  PaginatedResult,
   SearchResponse,
+  SearchResult,
 } from "./types.js";
 
 import packageJson from "../package.json" with { type: "json" };
@@ -591,6 +595,79 @@ export class MediaWikiClient {
     return (await this.request(params, opts)).data;
   }
 
+  /**
+   * Traverse a list-style Action API query via `continue` until the API is
+   * exhausted or a cap fires. Concats the extracted items from each page and
+   * returns them with pagination metadata so callers know whether the result
+   * was limited. A truncated response (byte cap) stops the loop with
+   * `capped: true`; a hard API/network error propagates to the caller.
+   */
+  async paginateAll<T>(
+    params: Record<string, string>,
+    extract: (data: Record<string, unknown>) => T[],
+    opts: PaginateOptions = {},
+  ): Promise<PaginatedResult<T>> {
+    const maxItems = opts.maxItems ?? 500;
+    const maxPages = opts.maxPages ?? 20;
+    const wallClockMs = opts.wallClockMs ?? 60000;
+
+    // exactOptionalPropertyTypes: build the opts object conditionally.
+    const requestOpts: ApiRequestOptions = {};
+    if (opts.maxBytes !== undefined) {
+      requestOpts.maxBytes = opts.maxBytes;
+    }
+
+    const items: T[] = [];
+    const currentParams = { ...params };
+    const startedAt = Date.now();
+    let pagesFetched = 0;
+    let capped = false;
+    let exhausted = false;
+
+    while (true) {
+      if (pagesFetched >= maxPages) {
+        capped = true;
+        break;
+      }
+      if (Date.now() - startedAt >= wallClockMs) {
+        capped = true;
+        break;
+      }
+
+      const result = await this.request(currentParams, requestOpts);
+      pagesFetched++;
+
+      if (result.truncated === true) {
+        capped = true;
+        break;
+      }
+
+      items.push(...extract(result.data));
+
+      const cont = result.data.continue as Continue | undefined;
+      if (!cont || Object.keys(cont).length === 0) {
+        exhausted = true;
+        break;
+      }
+      if (items.length >= maxItems) {
+        capped = true;
+        break;
+      }
+
+      for (const [key, value] of Object.entries(cont)) {
+        currentParams[key] = String(value);
+      }
+    }
+
+    const sliced = items.length > maxItems;
+    return {
+      items: items.slice(0, maxItems),
+      pagesFetched,
+      exhausted,
+      capped: capped || sliced,
+    };
+  }
+
   /** Fetch a raw URL, carrying the bot session cookies. */
   async rawFetch(
     input: RequestInfo,
@@ -611,15 +688,19 @@ function getClient(): MediaWikiClient {
 
 /**
  * Full-text search via the MediaWiki Action API (list=search).
+ *
+ * Fetches up to `limit` results, traversing `continue` automatically. The
+ * response includes a `pagination` field describing how the traversal ended
+ * ({ pagesFetched, exhausted, capped }).
  */
 export async function searchPages(
   query: string,
   limit = 10,
+  client: MediaWikiClient = getClient(),
 ): Promise<SearchResponse> {
   const log = getLogger().child({ operation: "searchPages", query, limit });
   log.info("searching pages");
 
-  const client = getClient();
   // If credentials are configured, log in so private wikis can be searched too.
   // Without this, wikis with $wgGroupPermissions['*']['read'] = false return
   // `readapidenied` for anonymous search requests.
@@ -627,19 +708,48 @@ export async function searchPages(
     await client.login();
   }
 
-  const data = (await client.apiRequestData({
-    action: "query",
-    list: "search",
-    srsearch: query,
-    srlimit: String(limit),
-    srprop: "size|wordcount|timestamp|snippet",
-  })) as SearchResponse;
+  // MediaWiki clamps srlimit to 50 for non-bot users; the server is treated as
+  // public/multi-tenant, so 50 is the safe per-request page size.
+  const pageSize = Math.min(limit, 50);
+  let totalHits = 0;
+
+  const result = await client.paginateAll<SearchResult>(
+    {
+      action: "query",
+      list: "search",
+      srsearch: query,
+      srlimit: String(pageSize),
+      srprop: "size|wordcount|timestamp|snippet",
+    },
+    (data) => {
+      const q = data.query as
+        | { searchinfo?: { totalhits?: number }; search?: SearchResult[] }
+        | undefined;
+      totalHits = q?.searchinfo?.totalhits ?? totalHits;
+      return q?.search ?? [];
+    },
+    {
+      maxItems: limit,
+      maxPages: Math.ceil(limit / pageSize) + 1,
+    },
+  );
 
   log.info(
-    { totalHits: data.query?.searchinfo?.totalhits ?? 0 },
+    { totalHits, pagesFetched: result.pagesFetched, capped: result.capped },
     "search completed",
   );
-  return data;
+
+  return {
+    query: {
+      searchinfo: { totalhits: totalHits },
+      search: result.items,
+    },
+    pagination: {
+      pagesFetched: result.pagesFetched,
+      exhausted: result.exhausted,
+      capped: result.capped,
+    },
+  };
 }
 
 /**

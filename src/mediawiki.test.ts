@@ -9,6 +9,7 @@ import {
   editPage,
   movePage,
   previewEditPage,
+  searchPages,
 } from "./mediawiki.js";
 import {
   deletePageSchema,
@@ -17,6 +18,7 @@ import {
   movePageSchema,
   toToolError,
 } from "./server.js";
+import type { SearchResult } from "./types.js";
 
 // getLogger calls getConfig, which needs a minimal environment even though the
 // tests instantiate MediaWikiClient directly with mock endpoints.
@@ -120,6 +122,42 @@ function makeClient(mock: MockServer, overrides?: Partial<ConstructorParameters<
     ...overrides,
   });
 }
+
+function makeResults(start: number, count: number): SearchResult[] {
+  return Array.from({ length: count }, (_, i) => ({
+    ns: 0,
+    title: `Page ${start + i}`,
+    pageid: start + i,
+    size: 100,
+    wordcount: 10,
+    snippet: "snippet",
+    timestamp: "2026-09-04T00:00:00Z",
+  }));
+}
+
+/** Mock server that serves `pages` of search results with continue traversal. */
+function searchServer(
+  pages: SearchResult[][],
+  totalHits: number,
+  pageSize = 50,
+): Promise<MockServer> {
+  return startServer(async (_req, res, body) => {
+    res.writeHead(200, defaultJsonHeaders());
+    const sroffset = body.get("sroffset");
+    const pageIndex = sroffset === null ? 0 : Number(sroffset) / pageSize;
+    const page = pages[pageIndex] ?? [];
+    const response: Record<string, unknown> = {
+      query: { searchinfo: { totalhits: totalHits }, search: page },
+    };
+    if (pageIndex < pages.length - 1) {
+      response.continue = { continue: "-||", sroffset: (pageIndex + 1) * pageSize };
+    }
+    res.end(JSON.stringify(response));
+  });
+}
+
+const extractSearch = (data: Record<string, unknown>): SearchResult[] =>
+  ((data.query as { search?: SearchResult[] } | undefined)?.search ?? []);
 
 describe("MediaWikiClient hardened request wrapper", () => {
   it("returns parsed JSON on a successful request", async () => {
@@ -621,5 +659,198 @@ describe("mandatory summary/reason schemas", () => {
     expect(
       movePageSchema.safeParse({ fromTitle: "A", toTitle: "B", reason: "r" }).success,
     ).toBe(true);
+  });
+});
+
+describe("paginateAll continuation traversal", () => {
+  it("traverses continue until exhausted", async () => {
+    const mock = await searchServer(
+      [makeResults(0, 50), makeResults(50, 50), makeResults(100, 20)],
+      120,
+    );
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+    );
+
+    expect(result.items.length).toBe(120);
+    expect(result.pagesFetched).toBe(3);
+    expect(result.exhausted).toBe(true);
+    expect(result.capped).toBe(false);
+    expect(mock.requests[1].body.get("sroffset")).toBe("50");
+    expect(mock.requests[1].body.get("continue")).toBe("-||");
+    expect(mock.requests[2].body.get("sroffset")).toBe("100");
+
+    await mock.close();
+  });
+
+  it("caps at maxItems", async () => {
+    const mock = await searchServer(
+      [makeResults(0, 50), makeResults(50, 50), makeResults(100, 20)],
+      120,
+    );
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+      { maxItems: 75 },
+    );
+
+    expect(result.items.length).toBe(75);
+    expect(result.pagesFetched).toBe(2);
+    expect(result.capped).toBe(true);
+    expect(result.exhausted).toBe(false);
+
+    await mock.close();
+  });
+
+  it("caps at maxPages", async () => {
+    const mock = await searchServer(
+      [makeResults(0, 50), makeResults(50, 50), makeResults(100, 20)],
+      120,
+    );
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+      { maxPages: 1 },
+    );
+
+    expect(result.pagesFetched).toBe(1);
+    expect(result.capped).toBe(true);
+    expect(result.exhausted).toBe(false);
+
+    await mock.close();
+  });
+
+  it("stops on byte-cap truncation", async () => {
+    const body = JSON.stringify({ query: { search: makeResults(0, 50) } });
+    const mock = await startServer(async (_req, res) => {
+      res.writeHead(200, { "Content-Length": String(body.length), ...defaultJsonHeaders() });
+      res.end(body);
+    });
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+      { maxBytes: 100 },
+    );
+
+    expect(result.pagesFetched).toBe(1);
+    expect(result.capped).toBe(true);
+    expect(result.items.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("stops when the wall-clock budget fires", async () => {
+    const mock = await startServer(async (_req, res) => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(
+        JSON.stringify({
+          query: { search: makeResults(0, 50) },
+          continue: { continue: "-||", sroffset: 50 },
+        }),
+      );
+    });
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+      { wallClockMs: 50 },
+    );
+
+    expect(result.pagesFetched).toBe(1);
+    expect(result.capped).toBe(true);
+
+    await mock.close();
+  });
+
+  it("returns exhausted for empty results", async () => {
+    const mock = await searchServer([[]], 0);
+    const client = makeClient(mock);
+
+    const result = await client.paginateAll<SearchResult>(
+      { action: "query", list: "search", srsearch: "foo", srlimit: "50" },
+      extractSearch,
+    );
+
+    expect(result.items).toEqual([]);
+    expect(result.pagesFetched).toBe(1);
+    expect(result.exhausted).toBe(true);
+    expect(result.capped).toBe(false);
+
+    await mock.close();
+  });
+});
+
+describe("searchPages with pagination", () => {
+  it("returns a single page when results fit", async () => {
+    const mock = await searchServer([makeResults(0, 10)], 10);
+    const client = makeClient(mock);
+
+    const result = await searchPages("foo", 10, client);
+
+    expect(mock.requests.length).toBe(1);
+    expect(mock.requests[0].body.get("srlimit")).toBe("10");
+    expect(result.query?.search.length).toBe(10);
+    expect(result.pagination).toEqual({
+      pagesFetched: 1,
+      exhausted: true,
+      capped: false,
+    });
+
+    await mock.close();
+  });
+
+  it("continues across pages up to the limit", async () => {
+    const mock = await searchServer(
+      [makeResults(0, 50), makeResults(50, 50), makeResults(100, 50)],
+      150,
+    );
+    const client = makeClient(mock);
+
+    const result = await searchPages("foo", 100, client);
+
+    expect(mock.requests.length).toBe(2);
+    expect(mock.requests[0].body.get("srlimit")).toBe("50");
+    expect(mock.requests[1].body.get("sroffset")).toBe("50");
+    expect(result.query?.search.length).toBe(100);
+    expect(result.query?.searchinfo?.totalhits).toBe(150);
+    expect(result.pagination).toEqual({
+      pagesFetched: 2,
+      exhausted: false,
+      capped: true,
+    });
+
+    await mock.close();
+  });
+
+  it("fetches more than 100 results fully via continuation", async () => {
+    const mock = await searchServer(
+      [makeResults(0, 50), makeResults(50, 50), makeResults(100, 20)],
+      120,
+    );
+    const client = makeClient(mock);
+
+    const result = await searchPages("foo", 120, client);
+
+    expect(mock.requests.length).toBe(3);
+    expect(result.query?.search.length).toBe(120);
+    expect(result.query?.searchinfo?.totalhits).toBe(120);
+    expect(result.pagination).toEqual({
+      pagesFetched: 3,
+      exhausted: true,
+      capped: false,
+    });
+
+    await mock.close();
   });
 });

@@ -23,6 +23,8 @@ export interface SearchResponse {
     };
     search: SearchResult[];
   };
+  /** How the paginated traversal ended (see paginateAll). */
+  pagination: PaginationMeta;
 }
 
 /** A page returned by read-page, combining parse HTML with optional wikitext. */
@@ -106,6 +108,36 @@ export interface ApiResult {
   truncated?: boolean;
   /** Full content length when truncated (from Content-Length or bytes observed). */
   fullSize?: number;
+}
+
+/** Metadata describing how a paginated traversal ended. */
+export interface PaginationMeta {
+  /** Number of API requests made. */
+  pagesFetched: number;
+  /** True when the API returned no `continue` — all results were fetched. */
+  exhausted: boolean;
+  /** True when the traversal stopped early (maxItems/maxPages/wall-clock/truncation/sliced). */
+  capped: boolean;
+}
+
+/** A `continue` object from the Action API, e.g. { continue: "-||", sroffset: 10 }. */
+export type Continue = Record<string, string | number>;
+
+/** Options for a single paginated traversal. */
+export interface PaginateOptions {
+  /** Maximum total items to return (default: 500). */
+  maxItems?: number;
+  /** Maximum API requests to make (default: 20). */
+  maxPages?: number;
+  /** Wall-clock budget in ms for the whole loop (default: 60000). */
+  wallClockMs?: number;
+  /** Per-response byte cap, passed through to the hardened request wrapper. */
+  maxBytes?: number;
+}
+
+/** Result of a paginated traversal. */
+export interface PaginatedResult<T> extends PaginationMeta {
+  items: T[];
 }
 
 /** Fixed vocabulary of error codes emitted across the tool boundary. */
