@@ -40,7 +40,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 interface MockServer {
   url: string;
   close: () => Promise<void>;
-  requests: { pathname: string; body: URLSearchParams; headers: IncomingMessage["headers"] }[];
+  requests: { pathname: string; body: URLSearchParams; rawBody: string; headers: IncomingMessage["headers"] }[];
 }
 
 function startServer(
@@ -52,7 +52,7 @@ function startServer(
   const server = createServer(async (req, res) => {
     const chunks = await readBody(req);
     const body = new URLSearchParams(chunks);
-    requests.push({ pathname: req.url ?? "", body, headers: req.headers });
+    requests.push({ pathname: req.url ?? "", body, rawBody: chunks, headers: req.headers });
 
     // Force Connection: close on every response so Node's fetch agent does not
     // sit on a pooled connection for multiple seconds between retries.
@@ -158,6 +158,22 @@ function searchServer(
 
 const extractSearch = (data: Record<string, unknown>): SearchResult[] =>
   ((data.query as { search?: SearchResult[] } | undefined)?.search ?? []);
+
+/** Parse raw multipart form data into { field → value } pairs. */
+function parseMultipart(raw: string, contentType: string): Map<string, string> {
+  const boundary = contentType.match(/boundary=([^;]+)/)?.[1];
+  if (!boundary) return new Map();
+  const parts = new Map<string, string>();
+  for (const segment of raw.split(`--${boundary}`)) {
+    const bodyStart = segment.indexOf("\r\n\r\n");
+    if (bodyStart < 0) continue;
+    const headers = segment.slice(0, bodyStart);
+    const name = headers.match(/name="([^"]+)"/)?.[1];
+    if (!name) continue;
+    parts.set(name, segment.slice(bodyStart + 4).replace(/\r\n$/, ""));
+  }
+  return parts;
+}
 
 describe("MediaWikiClient hardened request wrapper", () => {
   it("returns parsed JSON on a successful request", async () => {
@@ -401,6 +417,334 @@ describe("MediaWikiClient CSRF token auto-refresh", () => {
     ).rejects.toThrow(/protectedpage/);
     // login + token + single edit attempt
     expect(mock.requests.length).toBe(3);
+
+    await mock.close();
+  });
+});
+
+describe("MediaWikiClient multipart writes", () => {
+  /** Mock server handling login/token plumbing and multipart uploads. */
+  function uploadServer(
+    onUpload: (attempt: number) => { status: number; json: Record<string, unknown> } | Record<string, unknown>,
+  ): Promise<MockServer> {
+    let uploadCount = 0;
+    let tokenCount = 0;
+    return startServer(async (req, res, body) => {
+      const isMultipart = (req.headers["content-type"] ?? "").startsWith("multipart/form-data");
+      if (isMultipart) {
+        uploadCount++;
+        const result = onUpload(uploadCount);
+        const failed = result as { status?: number; json?: Record<string, unknown> };
+        if (typeof failed.status === "number") {
+          res.writeHead(failed.status);
+          res.end(JSON.stringify(failed.json ?? {}));
+          return;
+        }
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify(result));
+        return;
+      }
+      const action = body.get("action");
+      if (action === "login") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        tokenCount++;
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: `token-${tokenCount}` } } }));
+        return;
+      }
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({}));
+    });
+  }
+
+  function buildForm(token: string): FormData {
+    const form = new FormData();
+    form.set("action", "upload");
+    form.set("filename", "example.txt");
+    form.set("comment", "uploading");
+    form.set("token", token);
+    form.set("file", new Blob(["hello world"], { type: "text/plain" }), "example.txt");
+    return form;
+  }
+
+  /** Parse the stored raw request body into { field → value } pairs. */
+  function partsOf(req: MockServer["requests"][number]): Map<string, string> {
+    return parseMultipart(req.rawBody, req.headers["content-type"] ?? "");
+  }
+
+  it("posts multipart form data including format, maxlag, token, and file parts", async () => {
+    const mock = await uploadServer(() => ({
+      upload: { result: "Success", filename: "example.txt" },
+    }));
+    const client = makeClient(mock);
+
+    const result = await client.executeMultipartWrite(
+      "upload",
+      buildForm,
+      (d) => d as { upload?: { result?: string; filename?: string } },
+    );
+
+    expect(result.upload?.result).toBe("Success");
+    const uploadReq = mock.requests.find((r) => (r.headers["content-type"] ?? "").startsWith("multipart/form-data"));
+    expect(uploadReq).toBeDefined();
+    expect(uploadReq?.headers["content-type"]).toMatch(/^multipart\/form-data; boundary=/);
+    const parts = partsOf(uploadReq!);
+    expect(parts.get("action")).toBe("upload");
+    expect(parts.get("filename")).toBe("example.txt");
+    expect(parts.get("comment")).toBe("uploading");
+    expect(parts.get("token")).toBe("token-1");
+    expect(parts.get("format")).toBe("json");
+    expect(parts.get("maxlag")).toBe("5");
+    expect(parts.get("file")).toBe("hello world");
+    expect(uploadReq?.rawBody).toContain('name="file"; filename="example.txt"');
+    expect(uploadReq?.rawBody).toContain("Content-Type: text/plain");
+
+    await mock.close();
+  });
+
+  it("does not retry an HTTP 5xx because the upload may already be committed", async () => {
+    const mock = await uploadServer(() => ({ status: 500, json: { error: "boom" } }));
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d),
+    ).rejects.toThrow(/HTTP 500/);
+
+    const uploadReqs = mock.requests.filter((r) => (r.headers["content-type"] ?? "").startsWith("multipart/form-data"));
+    expect(uploadReqs.length).toBe(1); // no blind retry that could create a second revision
+
+    await mock.close();
+  });
+
+  it("cancels the response body when a non-2xx response stalls after headers", async () => {
+    let cancelled = false;
+    const mock = await startServer(async (req, res, body) => {
+      const isMultipart = (req.headers["content-type"] ?? "").startsWith("multipart/form-data");
+      if (isMultipart) {
+        res.on("error", () => undefined); // client cancels the stream; ignore EPIPE
+        res.on("close", () => {
+          cancelled = true;
+        });
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.write('{"error":"boom"');
+        await new Promise((resolve) => setTimeout(resolve, 200)); // stall after headers
+        return;
+      }
+      const action = body.get("action");
+      if (action === "login") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d),
+    ).rejects.toThrow(/HTTP 500/);
+    // The failure is an http_error, not a timeout waiting on the stalled body.
+    const second = await client.executeMultipartWrite("upload", buildForm, (d) => d).catch((err) => err);
+    expect(second).toBeInstanceOf(MediaWikiApiError);
+    expect(second.message).toMatch(/HTTP 500/);
+    expect(second.message).not.toMatch(/timed out/);
+    // Give the cancellation a moment to propagate to the server.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(cancelled).toBe(true);
+
+    await mock.close();
+  }, 15000);
+
+  it("retries a maxlag API error because it is rejected before mutation", async () => {
+    const mock = await uploadServer((attempt) =>
+      attempt === 1
+        ? { error: { code: "maxlag", info: "Server lag" } }
+        : { upload: { result: "Success" } },
+    );
+    const client = makeClient(mock);
+
+    const result = await client.executeMultipartWrite("upload", buildForm, (d) => d);
+
+    expect(result).toMatchObject({ upload: { result: "Success" } });
+    const uploadReqs = mock.requests.filter((r) => (r.headers["content-type"] ?? "").startsWith("multipart/form-data"));
+    expect(uploadReqs.length).toBe(2); // waiting for the lag is safe
+    expect(partsOf(uploadReqs[0]).get("token")).toBe("token-1");
+    expect(partsOf(uploadReqs[1]).get("token")).toBe("token-1");
+
+    await mock.close();
+  }, 15000);
+
+  it("refreshes the CSRF token and rebuilds the multipart body on badtoken", async () => {
+    const mock = await uploadServer((attempt) =>
+      attempt === 1
+        ? { error: { code: "badtoken", info: "Bad token" } }
+        : { upload: { result: "Success" } },
+    );
+    const client = makeClient(mock);
+
+    const result = await client.executeMultipartWrite(
+      "upload",
+      buildForm,
+      (d) => d as { upload?: { result?: string } },
+    );
+
+    expect(result.upload?.result).toBe("Success");
+    const uploadReqs = mock.requests.filter((r) => (r.headers["content-type"] ?? "").startsWith("multipart/form-data"));
+    expect(uploadReqs.length).toBe(2);
+    expect(partsOf(uploadReqs[0]).get("token")).toBe("token-1");
+    expect(partsOf(uploadReqs[1]).get("token")).toBe("token-2");
+    expect(partsOf(uploadReqs[0]).get("file")).toBe("hello world");
+    expect(partsOf(uploadReqs[1]).get("file")).toBe("hello world");
+
+    await mock.close();
+  });
+
+  it("fails fast after one CSRF token refresh on persistent badtoken", async () => {
+    let tokenRequests = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const action = body.get("action");
+      if (action === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        tokenRequests++;
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: `token-${tokenRequests}` } } }));
+        return;
+      }
+      res.end(JSON.stringify({ error: { code: "badtoken", info: "Bad token" } }));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d),
+    ).rejects.toThrow(/CSRF token rejected after one refresh/);
+    expect(tokenRequests).toBe(2);
+
+    await mock.close();
+  });
+
+  it("surfaces response_too_large when the response exceeds the byte cap", async () => {
+    const mock = await uploadServer(() => ({
+      upload: { result: "Success", padding: "x".repeat(2000) },
+    }));
+    const client = makeClient(mock);
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d, { maxBytes: 100 }),
+    ).rejects.toThrow(/response_too_large/);
+
+    await mock.close();
+  });
+
+  it("throws a timeout error when the server is too slow", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      const action = body.get("action");
+      if (action === "login") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock, { httpTimeoutMs: 100 });
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d),
+    ).rejects.toThrow(/timed out/);
+
+    await mock.close();
+  });
+
+  it("times out while the response body is still streaming", async () => {
+    // Headers arrive immediately, but the body trickles past the timeout —
+    // the abort must stay armed until the body has been fully read.
+    const mock = await startServer(async (_req, res, body) => {
+      res.on("error", () => undefined); // client aborts mid-body; ignore EPIPE
+      const action = body.get("action");
+      if (action === "login") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (action === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.writeHead(200, defaultJsonHeaders());
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      res.writeHead(200, defaultJsonHeaders());
+      res.write("{\"upload\":{\"result\":\"");
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      res.end("Success\"}}");
+    });
+    const client = makeClient(mock, { httpTimeoutMs: 100 });
+
+    await expect(
+      client.executeMultipartWrite("upload", buildForm, (d) => d),
+    ).rejects.toThrow(/timed out/);
+    // The failure is a timeout, not a JSON parse of a partial body.
+    const second = await client.executeMultipartWrite("upload", buildForm, (d) => d).catch((err) => err);
+    expect(second).toBeInstanceOf(MediaWikiApiError);
+    expect(second.message).toMatch(/timed out/);
+    expect(second.message).not.toMatch(/invalid_json/);
+
+    await mock.close();
+  });
+});
+
+describe("MediaWikiClient readBinaryResponse", () => {
+  it("returns the response bytes within the cap", async () => {
+    const mock = await startServer(async (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    });
+    const client = makeClient(mock);
+
+    const res = await fetch(`${mock.url}/file`);
+    const bytes = await client.readBinaryResponse(res, 10 * 1024);
+
+    expect(Array.from(bytes)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+    await mock.close();
+  });
+
+  it("rejects and cancels the stream when Content-Length exceeds the cap", async () => {
+    let cancelled = false;
+    const mock = await startServer(async (_req, res) => {
+      res.on("error", () => undefined); // client cancels the stream; ignore EPIPE
+      res.on("close", () => {
+        cancelled = true;
+      });
+      res.writeHead(200, { "Content-Length": "4096", "Content-Type": "application/octet-stream" });
+      res.write(Buffer.alloc(4096, 1));
+    });
+    const client = makeClient(mock);
+
+    const res = await fetch(`${mock.url}/file`);
+    await expect(
+      client.readBinaryResponse(res, 100),
+    ).rejects.toThrow(/file-too-large/);
+    // Give the cancellation a moment to propagate to the server.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(cancelled).toBe(true);
 
     await mock.close();
   });

@@ -579,6 +579,162 @@ export class MediaWikiClient {
     );
   }
 
+  /**
+   * Execute a multipart write with automatic CSRF token refresh.
+   *
+   * Identical semantics to {@link executeWrite}, but the body is a FormData
+   * produced by `buildForm`. Fetch bodies are single-use, so the factory is
+   * invoked for every attempt and again with a fresh token when `badtoken`
+   * forces a refresh.
+   */
+  async executeMultipartWrite<T>(
+    action: string,
+    buildForm: (token: string) => FormData,
+    buildResult: (data: Record<string, unknown>) => T,
+    opts: ApiRequestOptions = {},
+  ): Promise<T> {
+    await this.login();
+    let token = await this.getCsrfToken();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const data = await this.requestMultipart(() => buildForm(token), opts);
+        return buildResult(data);
+      } catch (err) {
+        if (err instanceof MediaWikiApiError && err.code === "badtoken") {
+          if (attempt === 0) {
+            this.invalidateCsrfToken();
+            token = await this.getCsrfToken();
+            continue;
+          }
+          throw new MediaWikiApiError(
+            "badtoken",
+            `${action}: CSRF token rejected after one refresh`,
+          );
+        }
+        throw err;
+      }
+    }
+
+    throw new MediaWikiApiError(
+      "badtoken",
+      `${action}: CSRF token rejected after one refresh`,
+    );
+  }
+
+  /**
+   * POST multipart/form-data to the Action API.
+   *
+   * Same hardening as {@link request} (timeout, maxlag, response byte caps),
+   * except that HTTP-level failures — 5xx, 429, timeout, and network errors —
+   * are NOT retried: an upload is not idempotent, the wiki may have committed
+   * the file before the response failed, and a blind retry would create a
+   * second revision that bypasses the caller's SHA-1 recheck. Only failures
+   * known to occur before mutation are retried: the API-level `maxlag` error
+   * here, plus the single `badtoken` refresh in
+   * {@link executeMultipartWrite}.
+   *
+   * The body comes from `buildForm` on every attempt because fetch bodies are
+   * single-use, and the timeout stays armed until the response body has been
+   * read so a stalled or trickling response still aborts. A non-2xx response
+   * cancels the response body before throwing, so the connection returns to
+   * the pool instead of staying occupied. A truncated response is surfaced as
+   * `response_too_large` rather than returned, because a partial upload result
+   * cannot be trusted.
+   */
+  async requestMultipart(
+    buildForm: () => FormData,
+    opts: ApiRequestOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const timeoutMs = opts.timeoutMs ?? this.config.httpTimeoutMs;
+    const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+    const maxRetries = opts.retries ?? 3;
+
+    const startedAt = Date.now();
+    const totalDeadlineMs = Math.min(timeoutMs * 2, 60000);
+
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const form = buildForm();
+        form.set("format", "json");
+        form.set("maxlag", "5");
+
+        const res = await sessionFetch(this, this.config.apiEndpoint, {
+          method: "POST",
+          body: form,
+          signal: controller.signal,
+        });
+
+        // The timer stays armed while the body streams; it is cleared only
+        // after the response has been fully read or the request has failed.
+        if (!res.ok) {
+          // Discard any response body so the connection returns to the pool
+          // instead of staying occupied while a failed response trickles in.
+          await res.body?.cancel().catch(() => undefined);
+          clearTimeout(timer);
+          throw new MediaWikiApiError(
+            "http_error",
+            `HTTP ${res.status}: ${res.statusText}`,
+          );
+        }
+
+        const result = await this.readJsonResponse(res, maxBytes);
+        clearTimeout(timer);
+
+        if (result.truncated) {
+          throw new MediaWikiApiError(
+            "response_too_large",
+            "Multipart response exceeded the configured byte cap",
+            { fullSize: result.fullSize },
+          );
+        }
+
+        if (result.data.error) {
+          const err = result.data.error as MediaWikiApiErrorBody;
+          if (err.code === "maxlag" && attempt < maxRetries) {
+            lastError = new MediaWikiApiError(err.code, err.info, err);
+            const delayMs = this.computeRetryDelay({
+              attempt,
+              reason: "maxlag",
+              retryAfterHeader: undefined,
+              startedAt,
+              totalDeadlineMs,
+            });
+            if (delayMs > 0) {
+              clearTimeout(timer);
+              await sleep(delayMs);
+              continue;
+            }
+          }
+          throw new MediaWikiApiError(err.code, err.info, err);
+        }
+
+        return result.data;
+      } catch (err) {
+        clearTimeout(timer);
+        lastError = err;
+
+        if (err instanceof Error && err.name === "AbortError") {
+          throw new MediaWikiApiError(
+            "timeout",
+            `Request timed out after ${timeoutMs}ms`,
+          );
+        }
+
+        // HTTP-level failures are not retried for uploads — see the doc
+        // comment above. Only the `maxlag` branch above may continue.
+        throw err;
+      }
+    }
+
+    throw this.toError(lastError, "Request failed after retries");
+  }
+
   /** Execute an Action API request without authenticating first. */
   async apiRequest(
     params: Record<string, string>,
@@ -593,6 +749,60 @@ export class MediaWikiClient {
     opts?: ApiRequestOptions,
   ): Promise<Record<string, unknown>> {
     return (await this.request(params, opts)).data;
+  }
+
+  /**
+   * Read a response body as bytes, enforcing a hard cap while streaming.
+   * Aborts the reader and throws `file-too-large` as soon as the cap is
+   * crossed, so oversized payloads are never fully buffered. Foundation for
+   * file download.
+   */
+  async readBinaryResponse(
+    res: Response,
+    maxBytes: number,
+  ): Promise<Uint8Array> {
+    const announced = Number(res.headers.get("content-length") ?? "0");
+    if (announced > maxBytes) {
+      // Cancel the stream so the connection returns to the pool instead of
+      // staying occupied while the oversized body arrives.
+      await res.body?.cancel().catch(() => undefined);
+      throw new MediaWikiApiError(
+        "file-too-large",
+        `Download exceeds the ${maxBytes}-byte limit`,
+        { size: announced, maxBytes },
+      );
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) return new Uint8Array();
+
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new MediaWikiApiError(
+          "file-too-large",
+          `Download exceeds the ${maxBytes}-byte limit`,
+          { size, maxBytes },
+        );
+      }
+      chunks.push(value);
+    }
+
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes;
   }
 
   /**
