@@ -42,6 +42,12 @@ export function mapCode(code: string): string {
     case "readapidenied":
     case "writeapidenied":
       return "permission-denied";
+    case "source-not-allowed":
+    case "file-too-large":
+    case "invalid_input":
+      return code;
+    case "invalid-input":
+      return "invalid-input";
     default:
       return "api-error";
   }

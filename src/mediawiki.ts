@@ -85,8 +85,13 @@ export class MediaWikiApiError extends Error {
   info: string;
   extra: Record<string, unknown>;
 
-  constructor(code: string, info: string, extra: Record<string, unknown> = {}) {
-    super(`MediaWiki API error ${code}: ${info}`);
+  constructor(
+    code: string,
+    info: string,
+    extra: Record<string, unknown> = {},
+    options?: ErrorOptions,
+  ) {
+    super(`MediaWiki API error ${code}: ${info}`, options);
     this.name = "MediaWikiApiError";
     this.code = code;
     this.info = info;

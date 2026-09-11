@@ -1,6 +1,8 @@
 // src/config.ts
 
 import "dotenv/config";
+import { isIP } from "node:net";
+import path from "node:path";
 import { z } from "zod";
 
 /**
@@ -57,6 +59,69 @@ const configSchema = z
       .describe(
         "Per-request HTTP timeout in milliseconds for MediaWiki API calls (default: 30000)",
       ),
+
+    MEDIAWIKI_MAX_TRANSFER_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1024)
+      .max(500 * 1024 * 1024)
+      .default(50 * 1024 * 1024)
+      .describe(
+        "Maximum transfer size in bytes for file uploads and downloads, from 1 KiB to 500 MiB (default: 52428800)",
+      ),
+
+    MEDIAWIKI_FILE_ROOTS: z
+      .string()
+      .optional()
+      .transform((value) =>
+        value === undefined || value.trim() === ""
+          ? []
+          : value
+              .split(",")
+              .map((p) => p.trim())
+              .filter((p) => p.length > 0),
+      )
+      .describe(
+        "Comma-separated absolute directory paths allowed as upload sources. Absent or empty disables path uploads.",
+      ),
+
+    MEDIAWIKI_UPLOAD_URL_HOSTS: z
+      .string()
+      .optional()
+      .transform((value) =>
+        value === undefined || value.trim() === ""
+          ? []
+          : value
+              .split(",")
+              .map((h) => h.trim().toLowerCase())
+              .filter((h) => h.length > 0),
+      )
+      .describe(
+        "Comma-separated exact HTTPS hostnames allowed as upload-from-URL sources. Absent or empty disables URL uploads.",
+      ),
+  })
+  .superRefine((data, ctx) => {
+    for (const root of data.MEDIAWIKI_FILE_ROOTS ?? []) {
+      if (!path.isAbsolute(root)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `MEDIAWIKI_FILE_ROOTS entries must be absolute paths; found '${root}'`,
+          path: ["MEDIAWIKI_FILE_ROOTS"],
+        });
+      }
+    }
+    for (const host of data.MEDIAWIKI_UPLOAD_URL_HOSTS ?? []) {
+      const valid = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(
+        host,
+      );
+      if (!valid || isIP(host) !== 0) {
+        ctx.addIssue({
+          code: "custom",
+          message: `MEDIAWIKI_UPLOAD_URL_HOSTS entries must be plain hostnames; found '${host}'`,
+          path: ["MEDIAWIKI_UPLOAD_URL_HOSTS"],
+        });
+      }
+    }
   })
   .refine(
     (data) =>
@@ -84,6 +149,12 @@ export interface MediaWikiConfig {
   password?: string | undefined;
   /** Per-request HTTP timeout in milliseconds for MediaWiki API calls */
   httpTimeoutMs: number;
+  /** Maximum transfer size in bytes for file uploads and downloads */
+  maxTransferBytes: number;
+  /** Absolute directory paths allowed as upload sources (empty = disabled) */
+  fileRoots: string[];
+  /** Exact HTTPS hostnames allowed for upload-from-URL (empty = disabled) */
+  uploadUrlHosts: string[];
 }
 
 export interface ServerConfig {
@@ -123,6 +194,9 @@ function loadConfig(): AppConfig {
       username: env.MEDIAWIKI_USERNAME,
       password: env.MEDIAWIKI_PASSWORD,
       httpTimeoutMs: env.MEDIAWIKI_HTTP_TIMEOUT_MS,
+      maxTransferBytes: env.MEDIAWIKI_MAX_TRANSFER_BYTES,
+      fileRoots: env.MEDIAWIKI_FILE_ROOTS,
+      uploadUrlHosts: env.MEDIAWIKI_UPLOAD_URL_HOSTS,
     },
     server: {
       mode,

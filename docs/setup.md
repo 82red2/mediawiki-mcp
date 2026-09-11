@@ -117,7 +117,28 @@ LOG_LEVEL=info
 
 # Optional — disable write tools
 READ_ONLY=false
+
+# Optional — maximum transfer size in bytes for file uploads and downloads.
+# Range 1 KiB to 500 MiB. Default: 52428800 (50 MiB).
+MEDIAWIKI_MAX_TRANSFER_BYTES=52428800
+
+# Optional — comma-separated absolute directory paths allowed as local file
+# upload sources. Absent or empty disables path uploads entirely.
+# Linux-only: path uploads require /proc/self/fd for descriptor verification
+# and are rejected on macOS and Windows.
+MEDIAWIKI_FILE_ROOTS=/srv/files,/data/shared
+
+# Optional — comma-separated exact HTTPS hostnames allowed for upload-from-URL.
+# Only https and only these hostnames; absent or empty disables URL uploads.
+MEDIAWIKI_UPLOAD_URL_HOSTS=static.example.com
 ```
+
+Upload and URL sources are locked down by default: without `MEDIAWIKI_FILE_ROOTS`
+local paths cannot be uploaded, and without `MEDIAWIKI_UPLOAD_URL_HOSTS`
+URL uploads refuse everything. Base64 uploads are always available. Path uploads
+are Linux-only (the server verifies upload descriptors through
+`/proc/self/fd`); attempts on macOS or Windows are rejected with
+`source-not-allowed` before any filesystem access.
 
 ### How to determine `MEDIAWIKI_URL`
 

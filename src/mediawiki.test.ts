@@ -119,6 +119,9 @@ function makeClient(mock: MockServer, overrides?: Partial<ConstructorParameters<
     username: "bot",
     password: "secret",
     httpTimeoutMs: 5000,
+    maxTransferBytes: 50 * 1024 * 1024,
+    fileRoots: [],
+    uploadUrlHosts: [],
     ...overrides,
   });
 }
