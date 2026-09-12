@@ -9,7 +9,15 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [MediaWik
 - Page edit or creation by title with dry-run/confirm safety flag
 - Page delete with dry-run/confirm safety flag
 - Page move/rename with dry-run/confirm safety flag
+- Media management (v0.1.0):
+  - File discovery: `list-files`, `list-page-files`, `find-duplicate-files`
+  - File metadata: `get-file-info` (current metadata + version history + thumbnails), `get-file-usage`
+  - File upload: `upload-file` from base64, configured local roots, or allowlisted HTTPS URLs; `complete-file-upload` for warned/stashed uploads
+  - File editing: `revert-file` to archived versions; File-page descriptions via `edit-page`; renames via `move-page` with SHA-1 guards
+  - File deletion: `delete-page` on `File:` titles with usage/version preview and `acknowledgeUsage`
+  - File download: `download-file` (current or archived bytes, credential-safe)
 - Two transport modes: stdio (local) and Streamable HTTP (remote)
+- Request hardening: timeouts, bounded retries, byte caps, `maxlag`, CSRF auto-refresh, structured errors, and per-attempt conflict guards on every mutation
 
 ## Prerequisites
 
@@ -227,13 +235,15 @@ Create or edit a wiki page by title. Destructive. By default runs in **dry-run**
 
 ### delete-page
 
-Delete a wiki page by title. Destructive. By default runs in **dry-run** mode — fetches the page and returns a preview without deleting. Set `confirm=true` to actually delete the page. `reason` is required.
+Delete a wiki page by title. Destructive. By default runs in **dry-run** mode — fetches the page and returns a preview without deleting. Set `confirm=true` to actually delete the page. `reason` is required. For `File:` titles the dry-run preview includes the file's version count and usage; deleting an in-use file requires `acknowledgeUsage=true`, and `expectedSha1` (from `get-file-info`) is re-checked before every attempt.
 
-| Parameter | Type    | Required | Description                                                            |
-| --------- | ------- | -------- | ---------------------------------------------------------------------- |
-| `title`   | string  | Yes      | The title of the page to delete                                        |
-| `reason`  | string  | Yes      | Reason for the deletion (required)                                     |
-| `confirm` | boolean | No       | `true` to delete; omit/`false` for a dry-run preview only (default) |
+| Parameter   | Type    | Required | Description                                                            |
+| ----------- | ------- | -------- | ---------------------------------------------------------------------- |
+| `title`     | string  | Yes      | The title of the page to delete                                        |
+| `reason`    | string  | Yes      | Reason for the deletion (required)                                     |
+| `expectedSha1` | string | No     | For `File:` titles — current SHA-1 from `get-file-info`; must still match before the deletion is attempted |
+| `acknowledgeUsage` | boolean | No | For `File:` titles — set `true` to confirm the usage preview was reviewed before deleting an in-use file |
+| `confirm`   | boolean | No       | `true` to delete; omit/`false` for a dry-run preview only (default) |
 
 ### move-page
 
@@ -244,7 +254,21 @@ Move/rename a wiki page from one title to another. Destructive. By default runs 
 | `fromTitle` | string  | Yes      | The current page title                                                 |
 | `toTitle`   | string  | Yes      | The new page title                                                     |
 | `reason`    | string  | Yes      | Reason for the move (required)                                         |
+| `expectedSha1` | string | No     | For `File:` titles — current SHA-1 from `get-file-info`; must still match before the move is attempted |
 | `confirm`   | boolean | No       | `true` to move; omit/`false` for a dry-run preview only (default)   |
+
+### Media tools
+
+All media tools are documented in [`docs/setup.md`](docs/setup.md#media-management).
+
+- **Reading** — `list-files`, `get-file-info`, `list-page-files`, `get-file-usage`, `find-duplicate-files`, `download-file` (all available, including in read-only mode)
+- **Writing** — `upload-file`, `complete-file-upload`, `revert-file`, plus File-aware `delete-page` and `move-page` with `expectedSha1`/`acknowledgeUsage` guards
+
+Every mutation re-checks its conflict guard (target absence for `create`;
+current SHA-1 equality for `new-version`, `revert-file`, file `delete-page`
+and file `move-page`) immediately before **each** network attempt, including
+`maxlag` retries and the post-`badtoken` CSRF refresh. Mutation requests never
+retry ambiguous HTTP 429/5xx/timeout/network failures.
 
 ## Error handling
 
@@ -268,7 +292,7 @@ Every tool returns failures in the same machine-actionable JSON shape with `isEr
 | `message` | Human-readable error message                                                |
 | `details` | Optional machine-actionable context (e.g. `{ title }`, `{ fullSize }`)       |
 
-The fixed vocabulary: `not-found`, `permission-denied`, `badtoken`, `ratelimited`, `timeout`, `api-error`, `invalid-input`, `missing-required-field`, `internal`. MediaWiki API error codes such as `missingtitle`, `protectedpage`, or `badtoken` are mapped onto the vocabulary where a match exists; unknown codes fall back to `api-error`. No raw exceptions escape the tool boundary.
+The fixed vocabulary: `not-found`, `permission-denied`, `badtoken`, `ratelimited`, `timeout`, `api-error`, `invalid-input`, `missing-required-field`, `conflict`, `upload-failed`, `url-unreachable`, `internal`. MediaWiki API error codes such as `missingtitle`, `protectedpage`, or `badtoken` are mapped onto the vocabulary where a match exists; `file-not-found`, `stash-not-found`, and `stashedfilenotfound` map to `not-found`, upload permission/disabled codes map to `permission-denied`, and unknown codes fall back to `api-error`. No raw exceptions escape the tool boundary.
 
 Required parameters are enforced by the tool input schema. A call that omits a required field (e.g. `summary` on `edit-page`, or `reason` on `delete-page`/`move-page`) is rejected by the MCP protocol with an `Invalid params` error naming the missing field before the tool handler runs.
 
@@ -305,6 +329,60 @@ mediawiki-mcp/
   package.json
   tsconfig.json
 ```
+
+## Release notes
+
+### v0.1.0 — 2026-09-11
+
+Media management implemented (task: [[Media Management]]). New tools:
+
+- **Read** — `list-files`, `get-file-info`, `list-page-files`,
+  `get-file-usage`, `find-duplicate-files`, `download-file` (credential-safe
+  current/archived byte downloads; returns `structuredContent` plus the bytes
+  as a base64 blob resource).
+- **Write** — `upload-file` (base64 / configured-root paths / allowlisted
+  HTTPS URLs, dry-run first, warnings never ignored, stash evidence
+  returned), `complete-file-upload` (stateless stash completion with
+  mandatory caller-supplied evidence — SHA-1, size, MIME, filename — bound
+  independently by the wiki's stash `canonicaltitle` and validated against
+  `prop=stashimageinfo`), `revert-file` (archived-version revert with
+  re-checked SHA-1).
+- File-aware `delete-page` (usage + version preview, `acknowledgeUsage`,
+  `expectedSha1` — required for File titles, with the in-use check run
+  inside the per-attempt guard) and `move-page` (`expectedSha1` required for
+  File titles).
+
+Safety:
+
+- Mutation requests run under a dedicated retry policy: only known
+  pre-mutation `maxlag` errors and a single `badtoken` refresh are retried;
+  ambiguous HTTP 429/5xx/timeout/network failures are never retried so a
+  committed write is never duplicated.
+- Conflict guards (target-absence for `create`; current-SHA-1 equality for
+  `new-version`, revert, and file delete/move; usage acknowledgement for
+  file deletion) run inside the request loop immediately before **every**
+  network attempt.
+- Cross-origin file downloads never receive the bot session cookie;
+  redirects are followed manually with per-hop cookie recalculation.
+- Media reads log in first when credentials are configured (private wikis),
+  mirroring `search-pages`/`read-page`; stash errors map `notloggedin` to
+  `permission-denied`.
+- The request timeout stays armed until the JSON body is fully read
+  (previously it expired when headers arrived), and non-2xx bodies are
+  cancelled so connections return to the pool.
+- New error vocabulary: `conflict`, `upload-failed`, `url-unreachable`,
+  `file-not-found`/`stash-not-found` (mapped to `not-found`),
+  upload permission/disable codes map to `permission-denied`.
+- Base64 sources are syntax-validated and size-capped mathematically before
+  decode; rooted path sources are descriptor-verified with the handle closed
+  on every path.
+- Fixed a latent bug where any API error code containing "enotfound"
+  (e.g. `stashedfilenotfound`) was misclassified as a network error and
+  retried up to three times.
+
+Configuration (locked down by default): `MEDIAWIKI_MAX_TRANSFER_BYTES`,
+`MEDIAWIKI_FILE_ROOTS`, `MEDIAWIKI_UPLOAD_URL_HOSTS`; docker-compose now
+forwards all three. See [`docs/setup.md`](docs/setup.md#media-management).
 
 ## License
 

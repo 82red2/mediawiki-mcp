@@ -209,6 +209,49 @@ describe("MediaWikiClient hardened request wrapper", () => {
     await mock.close();
   });
 
+  it("times out while the JSON response body is still streaming", async () => {
+    // The abort timer must stay armed past the headers, exactly like the
+    // multipart path: a stalled or trickling body cannot wait indefinitely.
+    const mock = await startServer(async (_req, res) => {
+      res.on("error", () => undefined); // client aborts mid-body; ignore EPIPE
+      res.writeHead(200, defaultJsonHeaders());
+      res.write('{"query":');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      res.end('{"search":[]}}');
+    });
+    const client = makeClient(mock, { httpTimeoutMs: 100 });
+
+    await expect(client.apiRequestData({ action: "query" })).rejects.toThrow(
+      /timed out/,
+    );
+
+    await mock.close();
+  });
+
+  it("cancels the response body on a non-2xx response", async () => {
+    let cancelled = false;
+    const mock = await startServer(async (_req, res) => {
+      res.on("error", () => undefined);
+      res.on("close", () => {
+        cancelled = true;
+      });
+      res.writeHead(500, { "Content-Type": "text/plain" });
+      res.write("still writing");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      res.end();
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      client.apiRequestData({ action: "query" }, { retries: 0 }),
+    ).rejects.toThrow(/HTTP 500/);
+    // Give the cancellation a moment to propagate to the server.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(cancelled).toBe(true);
+
+    await mock.close();
+  }, 15000);
+
   it("retries on 5xx and eventually succeeds", async () => {
     let count = 0;
     const mock = await startServer(async (_req, res) => {
@@ -965,7 +1008,7 @@ describe("write tools forward summary/reason to the API", () => {
     });
     const client = makeClient(mock);
 
-    await deletePage("Test", "my reason", client);
+    await deletePage("Test", "my reason", {}, client);
 
     const delReq = mock.requests.find((r) => r.body.get("action") === "delete");
     expect(delReq?.body.get("reason")).toBe("my reason");
@@ -979,7 +1022,7 @@ describe("write tools forward summary/reason to the API", () => {
     });
     const client = makeClient(mock);
 
-    await movePage("A", "B", "my reason", client);
+    await movePage("A", "B", "my reason", {}, client);
 
     const moveReq = mock.requests.find((r) => r.body.get("action") === "move");
     expect(moveReq?.body.get("reason")).toBe("my reason");
@@ -1006,6 +1049,687 @@ describe("mandatory summary/reason schemas", () => {
     expect(
       movePageSchema.safeParse({ fromTitle: "A", toTitle: "B", reason: "r" }).success,
     ).toBe(true);
+  });
+});
+
+describe("file deletions and moves re-check the SHA-1 guard", () => {
+  it("deletePage with expectedSha1 re-checks the SHA-1 before deleting", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        // Real wikis always describe namespaces; File (ns 6) is present.
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "File", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1aaa" }] } } },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "delete") {
+        res.end(JSON.stringify({ delete: { title: "File:Example.png", pageid: 1, logid: 1 } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    const result = await deletePage("File:Example.png", "housekeeping", { expectedSha1: "sha1aaa" }, client);
+
+    expect(result.success).toBe(true);
+    const shaQueries = mock.requests.filter((r) => r.body.get("prop") === "imageinfo");
+    expect(shaQueries.length).toBe(1);
+    const delReqs = mock.requests.filter((r) => r.body.get("action") === "delete");
+    expect(delReqs.length).toBe(1);
+
+    await mock.close();
+  });
+
+  it("deletePage fails with conflict when the file changed before the attempt", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "File", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1changed" }] } } },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("File:Example.png", "housekeeping", { expectedSha1: "sha1aaa" }, client),
+    ).rejects.toThrow(/conflict|changed/);
+    const delReqs = mock.requests.filter((r) => r.body.get("action") === "delete");
+    expect(delReqs.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("movePage without expectedSha1 skips the guard for non-file pages", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "move") {
+        res.end(JSON.stringify({ move: { from: "A", to: "B", reason: "r" } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    const result = await movePage("A", "B", "r", {}, client);
+    expect(result.success).toBe(true);
+    const shaQueries = mock.requests.filter((r) => r.body.get("prop") === "imageinfo");
+    expect(shaQueries.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("refuses deletePage/movePage on File titles without expectedSha1", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "File", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("File:Example.png", "housekeeping", {}, client),
+    ).rejects.toThrow(/expectedSha1/);
+    await expect(
+      movePage("File:Example.png", "File:Renamed.png", "r", {}, client),
+    ).rejects.toThrow(/expectedSha1/);
+    // Best-effort login for namespace resolution may fire, but no
+    // delete/move/write request was ever attempted.
+    const wrote = mock.requests.filter(
+      (r) =>
+        r.body.get("action") === "delete" ||
+        r.body.get("action") === "move" ||
+        r.body.get("action") === "edit",
+    );
+    expect(wrote.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("classifies localized File namespace aliases as files (Datei:, Fichier:, Bild:)", async () => {
+    // A wiki where File is localized to Datei with aliases Bild and Fichier.
+    const localized = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: {
+                "0": { "*": "" },
+                "6": { "*": "Datei", canonical: "File" },
+              },
+              namespacealiases: [{ id: 6, alias: "Bild" }, { id: 6, alias: "Fichier" }],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(localized);
+
+    // Every localized input must be classified as a File: title and be
+    // refused without expectedSha1 — proving the alias resolved to the
+    // canonical namespace instead of being treated as an ordinary page.
+    for (const aliasInput of [
+      "Datei:Example.png",
+      "Bild:Example.png",
+      "Fichier:Example.png",
+      "File:Example.png",
+    ]) {
+      await expect(deletePage(aliasInput, "r", {}, client)).rejects.toThrow(/expectedSha1/);
+    }
+
+    // The same holds for moves, and the canonicalized from title is what
+    // the wiki would receive for a confirmed move.
+    await expect(
+      movePage("Datei:Rename-me.png", "Datei:Renamed.png", "r", {}, client),
+    ).rejects.toThrow(/expectedSha1/);
+    await expect(
+      movePage("Fichier:Rename-me.png", "Fichier:Renamed.png", "r", {}, client),
+    ).rejects.toThrow(/expectedSha1/);
+
+    // A non-File title never triggers the file guard.
+    const plain = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: { namespaces: { "0": { "*": "" } }, namespacealiases: [] },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "delete") {
+        res.end(JSON.stringify({ delete: { title: "Development:Notes", pageid: 3, logid: 1 } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const plainClient = makeClient(plain);
+    const result = await deletePage("Development:Notes", "cleanup", {}, plainClient);
+    expect(result.success).toBe(true);
+    await plain.close();
+
+    await localized.close();
+  });
+
+  it("sends the canonical File: title on the wire for localized inputs", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: {
+                "0": { "*": "" },
+                "6": { "*": "Datei", canonical: "File" },
+              },
+              namespacealiases: [{ id: 6, alias: "Bild" }, { id: 6, alias: "Fichier" }],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1aaa" }] } } },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "query" && body.get("list") === "imageusage") {
+        res.end(JSON.stringify({ query: { imageusage: [] } }));
+        return;
+      }
+      if (reqAction === "delete") {
+        res.end(JSON.stringify({ delete: { title: "File:Example.png", pageid: 1, logid: 1 } }));
+        return;
+      }
+      if (reqAction === "move") {
+        res.end(JSON.stringify({ move: { from: "File:Example.png", to: "File:Renamed.png" } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    // A confirmed delete of the localized Datei: title must send the
+    // canonical File: title to the API — proving the guard classification
+    // and the wire title agree.
+    const delResult = await deletePage(
+      "Datei:Example.png",
+      "cleanup",
+      { expectedSha1: "sha1aaa" },
+      client,
+    );
+    expect(delResult.success).toBe(true);
+    const delReq = mock.requests.find((r) => r.body.get("action") === "delete");
+    expect(delReq?.body.get("title")).toBe("File:Example.png");
+
+    // A confirmed move must canonicalize BOTH the localized source and the
+    // localized destination on the wire.
+    const moveResult = await movePage(
+      "Bild:Example.png",
+      "Fichier:Renamed.png",
+      "rename",
+      { expectedSha1: "sha1aaa" },
+      client,
+    );
+    expect(moveResult.success).toBe(true);
+    const moveReq = mock.requests.find((r) => r.body.get("action") === "move");
+    expect(moveReq?.body.get("from")).toBe("File:Example.png");
+    expect(moveReq?.body.get("to")).toBe("File:Renamed.png");
+
+    await mock.close();
+  });
+
+  it("fails closed when namespace resolution fails for destructive ops", async () => {
+    const mock = await startServer(async (_req, res) => {
+      // Every request answers with a non-retryable API error so siteinfo can
+      // never resolve. The destructive operation must be REFUSED, not
+      // performed with the raw (possibly localized) title.
+      res.writeHead(200, defaultJsonHeaders());
+      res.end(JSON.stringify({ error: { code: "internal_api_error", info: "resolution unavailable" } }));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("Datei:Example.png", "r", { expectedSha1: "any" }, client),
+    ).rejects.toThrow(/refusing the destructive operation/);
+    await expect(
+      movePage("Datei:Example.png", "Datei:Renamed.png", "r", { expectedSha1: "any" }, client),
+    ).rejects.toThrow(/refusing the destructive operation/);
+    // No delete or move request was ever sent.
+    const acted = mock.requests.filter(
+      (r) => r.body.get("action") === "delete" || r.body.get("action") === "move",
+    );
+    expect(acted.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("fails closed when siteinfo returns an empty namespace map", async () => {
+    // A malformed/proxied siteinfo response with no namespace map is a
+    // FAILED lookup, not a successful one with no aliases: real wikis always
+    // describe namespaces. Destructive ops must refuse rather than classify
+    // a localized File title as an ordinary page.
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(JSON.stringify({ query: {} }));
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("Datei:Example.png", "r", { expectedSha1: "any" }, client),
+    ).rejects.toThrow(/refusing the destructive operation/);
+    await expect(
+      movePage("Fichier:Example.png", "Fichier:Renamed.png", "r", { expectedSha1: "any" }, client),
+    ).rejects.toThrow(/refusing the destructive operation/);
+    const acted = mock.requests.filter(
+      (r) => r.body.get("action") === "delete" || r.body.get("action") === "move",
+    );
+    expect(acted.length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("authenticates before the namespace lookup on private wikis", async () => {
+    // Anonymous siteinfo is rejected with readapidenied; after a successful
+    // login the same request succeeds. The strict resolver must log in
+    // FIRST, so the destructive operation is never refused (nor the alias
+    // lost) because the lookup ran anonymously. It must also not cache the
+    // anonymous rejection.
+    let loggedIn = false;
+    let siteinfoQueries = 0;
+    let deleteCount = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "login") {
+        loggedIn = true;
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        siteinfoQueries++;
+        if (!loggedIn) {
+          // Private wikis answer anonymous queries with readapidenied.
+          res.end(JSON.stringify({ error: { code: "readapidenied", info: "You need read permission" } }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "Datei", canonical: "File" } },
+              namespacealiases: [{ id: 6, alias: "Bild" }],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1aaa" }] } } },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "query" && body.get("list") === "imageusage") {
+        res.end(JSON.stringify({ query: { imageusage: [] } }));
+        return;
+      }
+      if (reqAction === "delete") {
+        deleteCount++;
+        res.end(JSON.stringify({ delete: { title: "File:Example.png", pageid: 1, logid: 1 } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    const result = await deletePage(
+      "Bild:Example.png",
+      "cleanup",
+      { expectedSha1: "sha1aaa" },
+      client,
+    );
+
+    expect(result.success).toBe(true);
+    expect(deleteCount).toBe(1);
+    // Every siteinfo query was authenticated (login happened first).
+    expect(siteinfoQueries).toBe(1);
+    const loginIndex = mock.requests.findIndex((r) => r.body.get("action") === "login");
+    const siteinfoIndex = mock.requests.findIndex(
+      (r) => r.body.get("meta") === "siteinfo",
+    );
+    expect(loginIndex).toBeGreaterThanOrEqual(0);
+    expect(siteinfoIndex).toBeGreaterThan(loginIndex);
+    const delReq = mock.requests.find((r) => r.body.get("action") === "delete");
+    expect(delReq?.body.get("title")).toBe("File:Example.png");
+
+    await mock.close();
+  });
+
+  it("evicts a cached anonymous namespace rejection so a later call can retry", async () => {
+    // Simulate the poisoning scenario directly: cache an anonymous
+    // readapidenied rejection, then log in and confirm the cache is evicted
+    // and the authenticated lookup succeeds.
+    let loggedIn = false;
+    let siteinfoQueries = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "login") {
+        loggedIn = true;
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        siteinfoQueries++;
+        if (!loggedIn) {
+          res.end(JSON.stringify({ error: { code: "readapidenied", info: "denied" } }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "Datei", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    // Seed the exact historical bug: an anonymous rejection is cached.
+    const rejected = client["fetchNamespaceAliases"]();
+    rejected.catch(() => undefined);
+    await expect(rejected).rejects.toThrow(/readapidenied/);
+    client["namespaceAliases"] = rejected;
+    expect(siteinfoQueries).toBe(1);
+
+    // A later strict resolution must log in, evict the cached rejection,
+    // and fetch a fresh authenticated map.
+    const canonical = await client.resolveNamespaceStrict("Datei:Example.png");
+    expect(canonical).toBe("File:Example.png");
+    expect(siteinfoQueries).toBe(2);
+    // The cache now holds a resolved (non-rejected) promise.
+    await expect(client["namespaceAliases"]).resolves.toBeInstanceOf(Map);
+
+    await mock.close();
+  });
+
+  it("refuses the destructive operation when login fails during resolution", async () => {
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "login") {
+        // Login is rejected: the destructive path must surface this instead
+        // of quietly continuing with an anonymous lookup.
+        res.end(JSON.stringify({ login: { result: "WrongPass", reason: "Incorrect password" } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("Datei:Example.png", "r", { expectedSha1: "any" }, client),
+    ).rejects.toThrow(/Could not authenticate to resolve the namespace/);
+    const acted = mock.requests.filter(
+      (r) => r.body.get("action") === "delete" || r.body.get("action") === "move",
+    );
+    expect(acted.length).toBe(0);
+    // No anonymous siteinfo was attempted before the failed login.
+    expect(mock.requests.filter((r) => r.body.get("meta") === "siteinfo").length).toBe(0);
+
+    await mock.close();
+  });
+
+  it("deletePage refuses unacknowledged deletion when the file is in use at guard time", async () => {
+    let imageusageQueries = 0;
+    let deleteCount = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "File", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1aaa" }] } } },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "query" && body.get("list") === "imageusage") {
+        imageusageQueries++;
+        // The file becomes used only AFTER the preview — the guard must
+        // still refuse the deletion.
+        res.end(JSON.stringify({ query: { imageusage: [{ pageid: 7, ns: 0, title: "Main Page" }] } }));
+        return;
+      }
+      if (reqAction === "delete") {
+        deleteCount++;
+        res.end(JSON.stringify({ delete: { title: "File:Example.png", pageid: 1, logid: 1 } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("File:Example.png", "housekeeping", { expectedSha1: "sha1aaa" }, client),
+    ).rejects.toThrow(/acknowledgeUsage/);
+    expect(imageusageQueries).toBe(1);
+    expect(deleteCount).toBe(0);
+
+    // With acknowledgement the deletion proceeds through the guard.
+    const ok = await deletePage(
+      "File:Example.png",
+      "housekeeping",
+      { expectedSha1: "sha1aaa", acknowledgeUsage: true },
+      client,
+    );
+    expect(ok.success).toBe(true);
+    expect(deleteCount).toBe(1);
+
+    await mock.close();
+  });
+
+  it("deletePage re-checks usage inside the guard on a badtoken retry", async () => {
+    let imageusageQueries = 0;
+    let deleteCount = 0;
+    const mock = await startServer(async (_req, res, body) => {
+      res.writeHead(200, defaultJsonHeaders());
+      const reqAction = body.get("action");
+      if (reqAction === "query" && body.get("meta") === "siteinfo") {
+        res.end(
+          JSON.stringify({
+            query: {
+              namespaces: { "0": { "*": "" }, "6": { "*": "File", canonical: "File" } },
+              namespacealiases: [],
+            },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "login") {
+        res.end(JSON.stringify({ login: { result: "Success" } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("meta") === "tokens" && body.get("type") === "csrf") {
+        res.end(JSON.stringify({ query: { tokens: { csrftoken: "token-1" } } }));
+        return;
+      }
+      if (reqAction === "query" && body.get("prop") === "imageinfo") {
+        res.end(
+          JSON.stringify({
+            query: { pages: { 1: { title: "File:Example.png", imageinfo: [{ sha1: "sha1aaa" }] } } },
+          }),
+        );
+        return;
+      }
+      if (reqAction === "query" && body.get("list") === "imageusage") {
+        imageusageQueries++;
+        if (imageusageQueries === 1) {
+          res.end(JSON.stringify({ query: { imageusage: [] } }));
+          return;
+        }
+        // The file becomes used only between the first attempt and the
+        // post-badtoken retry; the unacknowledged guard must block it.
+        res.end(JSON.stringify({ query: { imageusage: [{ pageid: 7, ns: 0, title: "Main Page" }] } }));
+        return;
+      }
+      if (reqAction === "delete") {
+        deleteCount++;
+        if (deleteCount === 1) {
+          res.end(JSON.stringify({ error: { code: "badtoken", info: "Bad token" } }));
+          return;
+        }
+        res.end(JSON.stringify({ delete: { title: "File:Example.png", pageid: 1, logid: 1 } }));
+        return;
+      }
+      res.end(JSON.stringify({}));
+    });
+    const client = makeClient(mock);
+
+    await expect(
+      deletePage("File:Example.png", "housekeeping", { expectedSha1: "sha1aaa" }, client),
+    ).rejects.toThrow(/acknowledgeUsage/);
+    // One unacknowledged attempt and one blocked retry — the guard ran
+    // before each network attempt.
+    expect(imageusageQueries).toBe(2);
+    expect(deleteCount).toBe(1);
+
+    await mock.close();
   });
 });
 

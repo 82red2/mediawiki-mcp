@@ -20,6 +20,10 @@ services:
       - PORT=${PORT:-3001}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - READ_ONLY=${READ_ONLY:-false}
+      - MEDIAWIKI_HTTP_TIMEOUT_MS=${MEDIAWIKI_HTTP_TIMEOUT_MS:-30000}
+      - MEDIAWIKI_MAX_TRANSFER_BYTES=${MEDIAWIKI_MAX_TRANSFER_BYTES:-52428800}
+      - MEDIAWIKI_FILE_ROOTS=${MEDIAWIKI_FILE_ROOTS:-}
+      - MEDIAWIKI_UPLOAD_URL_HOSTS=${MEDIAWIKI_UPLOAD_URL_HOSTS:-}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
       interval: 30s

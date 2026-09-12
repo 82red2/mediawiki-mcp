@@ -28,16 +28,52 @@ function sleep(ms: number): Promise<void> {
 }
 
 function isNetworkError(err: Error): boolean {
+  // Node fetch (undici) surfaces network failures as TypeError("fetch
+  // failed") carrying the real error in `cause`; node:http raises
+  // ERR_SOCKET_*/ECONN* errors directly. Match on those shapes instead of
+  // scanning the whole message, so a MediaWiki API error whose code merely
+  // CONTAINS a substring like "enotfound" (e.g. stashedfilenotfound) can
+  // never be mistaken for a network failure and retried.
+  const cause = (err as { cause?: unknown }).cause;
+  const causeCode =
+    cause && typeof cause === "object" && "code" in cause
+      ? String((cause as { code: unknown }).code)
+      : "";
+  if (causeCode !== "") {
+    const upper = causeCode.toUpperCase();
+    if (
+      upper.startsWith("ECONN") ||
+      upper === "ENOTFOUND" ||
+      upper === "ETIMEDOUT" ||
+      upper === "ENETUNREACH" ||
+      upper === "EHOSTUNREACH" ||
+      upper === "EAI_AGAIN" ||
+      upper.startsWith("ERR_SOCKET")
+    ) {
+      return true;
+    }
+  }
+
   const msg = err.message.toLowerCase();
   return (
-    msg.includes("fetch failed") ||
-    msg.includes("econnrefused") ||
-    msg.includes("enotfound") ||
-    msg.includes("etimedout") ||
-    msg.includes("econnreset") ||
-    msg.includes("socket") ||
-    msg.includes("network")
+    msg.startsWith("fetch failed") ||
+    msg.startsWith("network error") ||
+    msg.startsWith("socket") ||
+    msg.startsWith("connect econn") ||
+    msg.startsWith("getaddrinfo")
   );
+}
+
+/** Strip credentials from a URL for use in error payloads and logs. */
+function redactHref(href: string): string {
+  try {
+    const parsed = new URL(href);
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return "[malformed URL]";
+  }
 }
 
 /** Count how many lines would be added and removed by a text replacement. */
@@ -158,6 +194,33 @@ export class MediaWikiClient {
     this.config = config;
   }
 
+  /** Whether the client was constructed with credentials (private wikis). */
+  get hasCredentials(): boolean {
+    return (
+      this.config.username !== undefined && this.config.password !== undefined
+    );
+  }
+
+  /**
+   * Media-transfer policy used by the media tools: transfer caps, allowed
+   * file roots, allowed upload URL hosts, and the wiki origin.
+   */
+  get mediaPolicy(): {
+    maxTransferBytes: number;
+    fileRoots: string[];
+    uploadUrlHosts: string[];
+    wikiUrl: string;
+    httpTimeoutMs: number;
+  } {
+    return {
+      maxTransferBytes: this.config.maxTransferBytes,
+      fileRoots: this.config.fileRoots,
+      uploadUrlHosts: this.config.uploadUrlHosts,
+      wikiUrl: this.config.url,
+      httpTimeoutMs: this.config.httpTimeoutMs,
+    };
+  }
+
   /**
    * Resolve a user-supplied title that may use a namespace alias (e.g.
    * "Project:Foo" or "WP:Foo") to the canonical MediaWiki form
@@ -165,17 +228,14 @@ export class MediaWikiClient {
    *   - the title has no namespace prefix
    *   - the prefix is already a canonical namespace name
    *   - the siteinfo query fails (network error, private wiki, etc.)
-   *
-   * The siteinfo response is fetched at most once per client and cached.
    */
   async resolveNamespace(title: string): Promise<string> {
     const colon = title.indexOf(":");
     if (colon <= 0) return title;
 
-    const cache = (this.namespaceAliases ??= this.fetchNamespaceAliases());
     let aliases: Map<string, string>;
     try {
-      aliases = await cache;
+      aliases = await this.loadNamespaceAliases();
     } catch {
       return title;
     }
@@ -184,6 +244,93 @@ export class MediaWikiClient {
     const canonical = aliases.get(prefix.toLowerCase());
     if (!canonical) return title;
     return `${canonical}:${title.slice(colon + 1)}`;
+  }
+
+  /**
+   * Fail-closed namespace resolution for destructive operations.
+   *
+   * Authenticates FIRST when credentials are configured (private wikis
+   * reject anonymous siteinfo with `readapidenied`) and only then performs
+   * the namespace lookup. Unlike {@link resolveNamespace}, a failed login or
+   * siteinfo lookup is NOT tolerated: a localized File-namespace alias
+   * (Datei:, Fichier:, …) that fails to resolve would otherwise be treated
+   * as an ordinary page and skip the destructive file guards (expectedSha1,
+   * usage acknowledgement). Any failure is surfaced instead of silently
+   * proceeding with the raw title.
+   */
+  async resolveNamespaceStrict(title: string): Promise<string> {
+    const colon = title.indexOf(":");
+    if (colon <= 0) return title;
+
+    // Complete login successfully BEFORE the namespace lookup begins. A
+    // login failure on a destructive path is never swallowed.
+    if (this.hasCredentials) {
+      try {
+        await this.login();
+      } catch (err) {
+        throw new MediaWikiApiError(
+          "request_failed",
+          `Could not authenticate to resolve the namespace for "${title}"; refusing the destructive operation`,
+          { title },
+          { cause: err instanceof Error ? err : undefined },
+        );
+      }
+    }
+
+    let aliases: Map<string, string>;
+    try {
+      aliases = await this.loadNamespaceAliases();
+    } catch (err) {
+      throw new MediaWikiApiError(
+        "request_failed",
+        `Could not resolve the namespace for "${title}"; refusing the destructive operation`,
+        { title },
+        { cause: err instanceof Error ? err : undefined },
+      );
+    }
+
+    const prefix = title.slice(0, colon);
+    const canonical = aliases.get(prefix.toLowerCase());
+    if (!canonical) return title;
+    return `${canonical}:${title.slice(colon + 1)}`;
+  }
+
+  /**
+   * Fetch (or reuse) the cached namespace alias map.
+   *
+   * A rejected promise is evicted from the cache — both when an existing
+   * cached rejection is observed and when a fresh fetch fails — so an
+   * anonymous `readapidenied` failure can never poison a later authenticated
+   * lookup. Eviction also allows the current call to retry once with a fresh
+   * request after discarding a stale rejection.
+   */
+  private async loadNamespaceAliases(): Promise<Map<string, string>> {
+    const cached = this.namespaceAliases;
+    if (cached !== undefined) {
+      try {
+        return await cached;
+      } catch {
+        if (this.namespaceAliases === cached) {
+          this.namespaceAliases = undefined;
+        }
+        // Fall through and retry with a fresh, possibly authenticated,
+        // request.
+      }
+    }
+
+    const promise = this.fetchNamespaceAliases();
+    this.namespaceAliases = promise;
+    // Attach a no-op handler so a rejection between creation and the await
+    // below can never surface as an unhandled rejection.
+    promise.catch(() => undefined);
+    try {
+      return await promise;
+    } catch (err) {
+      if (this.namespaceAliases === promise) {
+        this.namespaceAliases = undefined;
+      }
+      throw err;
+    }
   }
 
   private async fetchNamespaceAliases(): Promise<Map<string, string>> {
@@ -198,8 +345,20 @@ export class MediaWikiClient {
       };
     };
 
+    const namespaces = data.query?.namespaces;
+    // A siteinfo response always describes the wiki's namespaces (at minimum
+    // the main namespace). An empty or missing map means the lookup did not
+    // actually succeed — malformed payload, proxy truncation, a cached error
+    // page — so fail the fetch. Fail-open callers fall back to the original
+    // title; fail-closed destructive callers refuse the operation.
+    if (!namespaces || Object.keys(namespaces).length === 0) {
+      throw new MediaWikiApiError(
+        "request_failed",
+        "siteinfo response did not contain a namespace map",
+      );
+    }
+
     const map = new Map<string, string>();
-    const namespaces = data.query?.namespaces ?? {};
 
     // Build a numeric-id → canonical-name lookup. Some namespaces (Special,
     // Media) have no canonical name; fall back to the localized "*" name.
@@ -236,6 +395,7 @@ export class MediaWikiClient {
     const timeoutMs = opts.timeoutMs ?? this.config.httpTimeoutMs;
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     const maxRetries = opts.retries ?? 3;
+    const policy = opts.policy ?? "read";
 
     // Always include maxlag so the wiki can throttle us politely.
     const body = new URLSearchParams({ ...params, format: "json", maxlag: "5" });
@@ -245,6 +405,13 @@ export class MediaWikiClient {
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      // Guards run immediately before every network attempt — the initial
+      // attempt, internal retries, and (for writes) the post-badtoken
+      // refresh — so they can never observe stale state.
+      if (opts.beforeAttempt) {
+        await opts.beforeAttempt();
+      }
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -257,11 +424,23 @@ export class MediaWikiClient {
           body,
           signal: controller.signal,
         });
-        clearTimeout(timer);
 
+        // The abort timer stays armed while the body streams; it is cleared
+        // only after the response has been fully read (or failed), so a
+        // stalled or trickling body still aborts — the same guarantee the
+        // multipart path provides.
         if (!res.ok) {
+          // Discard/cancel the (possibly stale) body so the connection
+          // returns to the pool instead of staying occupied while a failed
+          // response trickles in.
+          await res.body?.cancel().catch(() => undefined);
+          clearTimeout(timer);
+
           const retryable = res.status === 429 || (res.status >= 500 && res.status < 600);
-          if (retryable) {
+          // Ambiguous HTTP failures are never retried for mutation policies:
+          // a write may have committed before the failure, and a blind retry
+          // could mutate twice (see the upload doc comment).
+          if (retryable && policy === "read") {
             lastError = new MediaWikiApiError(
               res.status === 429 ? "ratelimited" : "server_error",
               `HTTP ${res.status}: ${res.statusText}`,
@@ -286,27 +465,34 @@ export class MediaWikiClient {
           );
         }
 
-        const { data, truncated, fullSize } = await this.readJsonResponse(
-          res,
-          maxBytes,
-        );
+        let data: Record<string, unknown>;
+        let truncated: boolean | undefined;
+        let fullSize: number | undefined;
+        try {
+          const body = await this.readJsonResponse(res, maxBytes);
+          data = body.data;
+          truncated = body.truncated;
+          fullSize = body.fullSize;
+        } finally {
+          clearTimeout(timer);
+        }
 
         if (data.error) {
           const err = data.error as MediaWikiApiErrorBody;
-          if (err.code === "maxlag") {
+          // maxlag is the one failure known to be rejected before mutation,
+          // so it is the only API error retried under the mutation policy.
+          if (err.code === "maxlag" && policy !== "none" && attempt < maxRetries) {
             lastError = new MediaWikiApiError(err.code, err.info, err);
-            if (attempt < maxRetries) {
-              const delayMs = this.computeRetryDelay({
-                attempt,
-                reason: "maxlag",
-                retryAfterHeader: undefined,
-                startedAt,
-                totalDeadlineMs,
-              });
-              if (delayMs > 0) {
-                await sleep(delayMs);
-                continue;
-              }
+            const delayMs = this.computeRetryDelay({
+              attempt,
+              reason: "maxlag",
+              retryAfterHeader: undefined,
+              startedAt,
+              totalDeadlineMs,
+            });
+            if (delayMs > 0) {
+              await sleep(delayMs);
+              continue;
             }
           }
           throw new MediaWikiApiError(err.code, err.info, err);
@@ -321,7 +507,7 @@ export class MediaWikiClient {
         lastError = err;
 
         if (err instanceof Error && err.name === "AbortError") {
-          if (attempt < maxRetries) {
+          if (policy === "read" && attempt < maxRetries) {
             const delayMs = this.computeRetryDelay({
               attempt,
               reason: "timeout",
@@ -341,7 +527,7 @@ export class MediaWikiClient {
         }
 
         if (err instanceof Error && isNetworkError(err)) {
-          if (attempt < maxRetries) {
+          if (policy === "read" && attempt < maxRetries) {
             const delayMs = this.computeRetryDelay({
               attempt,
               reason: "network",
@@ -549,18 +735,38 @@ export class MediaWikiClient {
    * If the API rejects the token with `badtoken`, the cache is invalidated,
    * a fresh token is fetched, and the write is retried exactly once.
    * Genuine auth failures fail fast after the single retry.
+   *
+   * Requests run under the `mutation` retry policy: only API `maxlag` errors
+   * are retried internally, never ambiguous HTTP 429/5xx/timeout/network
+   * failures. `beforeAttempt`, when supplied, is invoked inside the request
+   * loop immediately before every network attempt — the initial attempt, any
+   * internal `maxlag` retry, and the post-`badtoken` refresh — so conflict
+   * guards (existence / SHA-1 / usage) always observe current state.
    */
   async executeWrite<T>(
     action: string,
     params: Record<string, string>,
     buildResult: (data: Record<string, unknown>) => T,
+    opts: ApiRequestOptions = {},
   ): Promise<T> {
     await this.login();
     let token = await this.getCsrfToken();
 
+    // exactOptionalPropertyTypes keeps presence explicit.
+    const requestOpts: ApiRequestOptions = {
+      policy: "mutation",
+      retries: opts.retries ?? 3,
+    };
+    if (opts.beforeAttempt !== undefined) {
+      requestOpts.beforeAttempt = opts.beforeAttempt;
+    }
+
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const data = await this.apiRequestData({ ...params, token });
+        const data = await this.apiRequestData(
+          { ...params, token },
+          requestOpts,
+        );
         return buildResult(data);
       } catch (err) {
         if (err instanceof MediaWikiApiError && err.code === "badtoken") {
@@ -590,7 +796,8 @@ export class MediaWikiClient {
    * Identical semantics to {@link executeWrite}, but the body is a FormData
    * produced by `buildForm`. Fetch bodies are single-use, so the factory is
    * invoked for every attempt and again with a fresh token when `badtoken`
-   * forces a refresh.
+   * forces a refresh. `beforeAttempt` runs inside `requestMultipart`'s own
+   * loop (see {@link requestMultipart} for retry-policy details).
    */
   async executeMultipartWrite<T>(
     action: string,
@@ -639,6 +846,12 @@ export class MediaWikiClient {
    * here, plus the single `badtoken` refresh in
    * {@link executeMultipartWrite}.
    *
+   * `opts.beforeAttempt` is invoked immediately before every network attempt
+   * in this loop (the initial attempt and any `maxlag` retry). After a
+   * `badtoken`, `executeMultipartWrite` restarts this method with a fresh
+   * token, invoking `beforeAttempt` again at the top of the new loop, so
+   * conflict guards can never observe stale state.
+   *
    * The body comes from `buildForm` on every attempt because fetch bodies are
    * single-use, and the timeout stays armed until the response body has been
    * read so a stalled or trickling response still aborts. A non-2xx response
@@ -654,6 +867,7 @@ export class MediaWikiClient {
     const timeoutMs = opts.timeoutMs ?? this.config.httpTimeoutMs;
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     const maxRetries = opts.retries ?? 3;
+    const policy = opts.policy ?? "mutation";
 
     const startedAt = Date.now();
     const totalDeadlineMs = Math.min(timeoutMs * 2, 60000);
@@ -661,6 +875,10 @@ export class MediaWikiClient {
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (opts.beforeAttempt) {
+        await opts.beforeAttempt();
+      }
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -701,7 +919,13 @@ export class MediaWikiClient {
 
         if (result.data.error) {
           const err = result.data.error as MediaWikiApiErrorBody;
-          if (err.code === "maxlag" && attempt < maxRetries) {
+          // maxlag is known to be rejected before mutation, so it is the
+          // only retryable failure under the mutation policy.
+          if (
+            err.code === "maxlag" &&
+            policy !== "none" &&
+            attempt < maxRetries
+          ) {
             lastError = new MediaWikiApiError(err.code, err.info, err);
             const delayMs = this.computeRetryDelay({
               attempt,
@@ -811,6 +1035,169 @@ export class MediaWikiClient {
   }
 
   /**
+   * Whether a URL belongs to the configured wiki origin.
+   *
+   * Session cookies are attached only to the wiki's own API/upload origin;
+   * file bytes served from other origins (CDNs, object storage) are fetched
+   * without credentials so bot session cookies can never leak to a third
+   * party or an attacker-chosen redirect target.
+   */
+  isOrigin(urlString: string): boolean {
+    let parsed: URL;
+    try {
+      parsed = new URL(urlString);
+    } catch {
+      return false;
+    }
+    const wiki = new URL(this.config.url);
+    return (
+      parsed.protocol === wiki.protocol &&
+      parsed.hostname === wiki.hostname &&
+      parsed.port === wiki.port
+    );
+  }
+
+  /**
+   * Fetch a URL and read it as binary bytes, with credential safety and the
+   * full transfer-cap hardening from {@link readBinaryResponse}.
+   *
+   * - Only http/https URLs are accepted.
+   * - Session cookies are attached ONLY when the request's current origin is
+   *   the configured wiki origin (`{@link isOrigin}`).
+   * - Redirects are followed manually with a small hop limit, validating
+   *   http/https and recalculating cookie eligibility at every hop so an
+   *   automatic redirect can never carry a manually attached cookie to
+   *   another origin.
+   * - Redirects away from the wiki origin drop the cookies; redirects back
+   *   re-attach them.
+   * - Timeout and per-hop byte caps are enforced; a non-2xx final response is
+   *   surfaced as `url-unreachable`.
+   *
+   * This is the foundation for file downloads; it deliberately does not reuse
+   * {@link sessionFetch} (whose cookie jar goes on every URL) and never
+   * stores cookies from cross-origin responses.
+   */
+  async fetchBinaryUrl(
+    urlString: string,
+    maxBytes: number,
+    opts: { timeoutMs?: number; hopLimit?: number } = {},
+  ): Promise<Uint8Array> {
+    const timeoutMs = opts.timeoutMs ?? this.config.httpTimeoutMs;
+    const hopLimit = opts.hopLimit ?? 5;
+
+    let current = new URL(urlString);
+    const seenHrefs = new Set<string>();
+
+    for (let hop = 0; hop < hopLimit; hop++) {
+      if (current.protocol !== "http:" && current.protocol !== "https:") {
+        throw new MediaWikiApiError(
+          "url-unreachable",
+          "Download URLs must use http or https",
+          { url: redactHref(current.href) },
+        );
+      }
+
+      // Bail out on redirect loops before burning the timeout budget. The
+      // key is the full URL, not just the origin, so legitimate same-origin
+      // redirects (e.g. wiki short-URL rewrites) are not mistaken for loops.
+      const href = current.href;
+      if (seenHrefs.has(href)) {
+        throw new MediaWikiApiError(
+          "url-unreachable",
+          "Download URL redirected in a loop",
+        );
+      }
+      seenHrefs.add(href);
+
+      const sameOrigin = this.isOrigin(current.href);
+      const headers = new Headers({ "User-Agent": USER_AGENT });
+      if (sameOrigin) {
+        const cookie = this.jar.header();
+        if (cookie) {
+          headers.set("Cookie", cookie);
+        }
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let res: Response;
+      try {
+        res = await fetch(current, {
+          method: "GET",
+          headers,
+          redirect: "manual",
+          signal: controller.signal,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        if (err instanceof Error && err.name === "AbortError") {
+          throw new MediaWikiApiError(
+            "timeout",
+            `Download timed out after ${timeoutMs}ms`,
+            { url: redactHref(current.href) },
+          );
+        }
+        throw new MediaWikiApiError(
+          "url-unreachable",
+          `Download failed: ${err instanceof Error ? err.message : String(err)}`,
+          { url: redactHref(current.href) },
+          { cause: err instanceof Error ? err : undefined },
+        );
+      }
+
+      const status = res.status;
+      const location = res.headers.get("location");
+
+      if (status >= 300 && status < 400 && location) {
+        clearTimeout(timer);
+        // Consume/cancel the (typically empty) redirect body so the
+        // connection returns to the pool.
+        await res.body?.cancel().catch(() => undefined);
+        current = new URL(location, current);
+        continue;
+      }
+
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        clearTimeout(timer);
+        throw new MediaWikiApiError(
+          "url-unreachable",
+          `Download failed with HTTP ${status}`,
+          { url: redactHref(current.href), status },
+        );
+      }
+
+      // The timer stays armed while the body streams; a timeout mid-body
+      // surfaces as an AbortError here and is mapped to the stable timeout
+      // code instead of leaking as a raw fetch error. The timer is cleared
+      // on BOTH the success and failure paths (finally), so a successful
+      // download never retains a timer that could keep a short-lived stdio
+      // process alive.
+      try {
+        return await this.readBinaryResponse(res, maxBytes);
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          await res.body?.cancel().catch(() => undefined);
+          throw new MediaWikiApiError(
+            "timeout",
+            `Download timed out after ${timeoutMs}ms`,
+            { url: redactHref(current.href) },
+          );
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw new MediaWikiApiError(
+      "url-unreachable",
+      "Download redirected too many times",
+      { url: redactHref(current.href) },
+    );
+  }
+
+  /**
    * Traverse a list-style Action API query via `continue` until the API is
    * exhausted or a cap fires. Concats the extracted items from each page and
    * returns them with pagination metadata so callers know whether the result
@@ -894,7 +1281,7 @@ export class MediaWikiClient {
 
 let _client: MediaWikiClient | undefined;
 
-function getClient(): MediaWikiClient {
+export function getClient(): MediaWikiClient {
   if (!_client) {
     _client = new MediaWikiClient(getConfig().mediawiki);
   }
@@ -1183,19 +1570,125 @@ export async function previewEditPage(
 }
 
 /**
+ * Options for file-aware deletions and moves.
+ */
+export interface FileProtectionOptions {
+  /**
+   * Current SHA-1 of the file from `get-file-info`. REQUIRED for `File:`
+   * titles; the check is re-run immediately before every network attempt
+   * (see `beforeAttempt`), so a file changed since the preview fails with
+   * `conflict` instead of deleting/moving a newer version.
+   */
+  expectedSha1?: string;
+  /**
+   * When true, the user acknowledges the delete-preview's usage list before
+   * deleting a `File:` title that is embedded by other pages. The
+   * unacknowledged in-use check runs inside the per-attempt guard, so it
+   * can never go stale during retries. Only used by {@link deletePage}.
+   */
+  acknowledgeUsage?: boolean;
+}
+
+/**
  * Delete a page by title using the Action API (action=delete).
+ *
+ * For `File:` titles (detected via a `File:`/`Image:` prefix), the deletion
+ * removes the file itself. `expectedSha1` is REQUIRED for file titles and is
+ * re-checked immediately before every network attempt; deleting an in-use
+ * file without `acknowledgeUsage` fails with `conflict` (the usage check also
+ * runs inside the per-attempt guard, so a file that becomes used between the
+ * preview and the request — or during a maxlag/badtoken retry — is never
+ * deleted unacknowledged).
  */
 export async function deletePage(
   title: string,
   reason: string,
+  opts: FileProtectionOptions = {},
   client: MediaWikiClient = getClient(),
 ): Promise<MutationResponse> {
   const log = getLogger().child({ operation: "deletePage", title });
   log.info("deleting page");
 
+  // A canonical File:/Image: title is a file without any lookup, so the
+  // required-guard check fails fast before any network work. Other prefixed
+  // titles go through FAIL-CLOSED namespace resolution to discover
+  // localized File aliases (Datei:, Fichier:, …); if that lookup fails the
+  // deletion is refused instead of treating the title as an ordinary page.
+  const isCanonicalFile = /^(file|image):/i.test(title);
+  if (isCanonicalFile && opts.expectedSha1 === undefined) {
+    throw new MediaWikiApiError(
+      "missing-required-field",
+      "expectedSha1 is required when deleting a File: title (from get-file-info)",
+      { title },
+    );
+  }
+
+  const canonicalTitle = isCanonicalFile
+    ? title
+    : await client.resolveNamespaceStrict(title);
+  const isFile = isCanonicalFile || /^(file|image):/i.test(canonicalTitle);
+  if (isFile && opts.expectedSha1 === undefined) {
+    throw new MediaWikiApiError(
+      "missing-required-field",
+      "expectedSha1 is required when deleting a File: title (from get-file-info)",
+      { title: canonicalTitle },
+    );
+  }
+
+  const guard = async (): Promise<void> => {
+    if (!isFile) return;
+    const sha1 = opts.expectedSha1 as string;
+
+    if (opts.acknowledgeUsage !== true) {
+      // Re-check usage inside the per-attempt guard: a file that becomes
+      // used before the first attempt or during a retry must still require
+      // acknowledgement.
+      const usage = (await client.apiRequestData({
+        action: "query",
+        list: "imageusage",
+        iutitle: canonicalTitle,
+        iulimit: "1",
+      })) as { query?: { imageusage?: unknown[] } };
+      if ((usage.query?.imageusage ?? []).length > 0) {
+        throw new MediaWikiApiError(
+          "conflict",
+          "The file is used by at least one page; re-call with acknowledgeUsage=true to delete it",
+          { title: canonicalTitle },
+        );
+      }
+    }
+
+    const data = (await client.apiRequestData({
+      action: "query",
+      prop: "imageinfo",
+      titles: canonicalTitle,
+      iiprop: "sha1",
+    })) as {
+      query?: {
+        pages?: Record<string, { imageinfo?: { sha1?: string }[]; missing?: unknown }>;
+      };
+    };
+    const page = Object.values(data.query?.pages ?? {})[0];
+    if (!page || page.missing || !page.imageinfo?.[0]?.sha1) {
+      throw new MediaWikiApiError(
+        "file-not-found",
+        `File does not exist: ${canonicalTitle}`,
+        { title: canonicalTitle },
+      );
+    }
+    const current = page.imageinfo[0].sha1!;
+    if (current !== sha1) {
+      throw new MediaWikiApiError(
+        "conflict",
+        "File changed since the preview; re-fetch get-file-info and retry",
+        { title: canonicalTitle, expected: sha1, current },
+      );
+    }
+  };
+
   const data = await client.executeWrite(
     "delete",
-    { action: "delete", title, reason },
+    { action: "delete", title: canonicalTitle, reason },
     (d) => d as {
       delete?: {
         title?: string;
@@ -1203,6 +1696,7 @@ export async function deletePage(
         logid?: number;
       };
     },
+    { beforeAttempt: guard },
   );
 
   const del = data.delete;
@@ -1221,30 +1715,105 @@ export async function deletePage(
 
 /**
  * Move/rename a page by title using the Action API (action=move).
+ *
+ * For `File:` titles (detected via a `File:`/`Image:` prefix), moving renames
+ * the file and requires the `movefile` right. `expectedSha1` is REQUIRED for
+ * file titles and is re-checked immediately before every network attempt.
  */
 export async function movePage(
   fromTitle: string,
   toTitle: string,
   reason?: string,
+  opts: FileProtectionOptions = {},
   client: MediaWikiClient = getClient(),
 ): Promise<MutationResponse> {
   const log = getLogger().child({ operation: "movePage", fromTitle, toTitle });
   log.info("moving page");
 
+  // A canonical File:/Image: source is a file without any lookup, so the
+  // required-guard check fails fast before any network work. Other prefixed
+  // titles go through FAIL-CLOSED namespace resolution to discover
+  // localized File aliases (Datei:, Fichier:, …); if that lookup fails the
+  // move is refused instead of treating the title as an ordinary page.
+  const isCanonicalFile = /^(file|image):/i.test(fromTitle);
+  if (isCanonicalFile && opts.expectedSha1 === undefined) {
+    throw new MediaWikiApiError(
+      "missing-required-field",
+      "expectedSha1 is required when moving a File: title (from get-file-info)",
+      { title: fromTitle },
+    );
+  }
+
+  const canonicalFrom = isCanonicalFile
+    ? fromTitle
+    : await client.resolveNamespaceStrict(fromTitle);
+  // The destination may be localized even when the source is canonical, so
+  // resolve it independently; already-canonical or unprefixed titles need no
+  // lookup.
+  const canonicalTo =
+    /^(file|image):/i.test(toTitle) || !toTitle.includes(":")
+      ? toTitle
+      : await client.resolveNamespaceStrict(toTitle);
+
   const params: Record<string, string> = {
     action: "move",
-    from: fromTitle,
-    to: toTitle,
+    from: canonicalFrom,
+    to: canonicalTo,
   };
   if (reason) params.reason = reason;
 
-  const data = await client.executeWrite("move", params, (d) => d as {
-    move?: {
-      from?: string;
-      to?: string;
-      reason?: string;
+  const isFile = isCanonicalFile || /^(file|image):/i.test(canonicalFrom);
+  if (isFile && opts.expectedSha1 === undefined) {
+    throw new MediaWikiApiError(
+      "missing-required-field",
+      "expectedSha1 is required when moving a File: title (from get-file-info)",
+      { title: canonicalFrom },
+    );
+  }
+
+  const guard = async (): Promise<void> => {
+    if (!isFile) return;
+    const sha1 = opts.expectedSha1 as string;
+    const data = (await client.apiRequestData({
+      action: "query",
+      prop: "imageinfo",
+      titles: canonicalFrom,
+      iiprop: "sha1",
+    })) as {
+      query?: {
+        pages?: Record<string, { imageinfo?: { sha1?: string }[]; missing?: unknown }>;
+      };
     };
-  });
+    const page = Object.values(data.query?.pages ?? {})[0];
+    if (!page || page.missing || !page.imageinfo?.[0]?.sha1) {
+      throw new MediaWikiApiError(
+        "file-not-found",
+        `File does not exist: ${canonicalFrom}`,
+        { title: canonicalFrom },
+      );
+    }
+    const current = page.imageinfo[0].sha1!;
+    if (current !== sha1) {
+      throw new MediaWikiApiError(
+        "conflict",
+        "File changed since the preview; re-fetch get-file-info and retry",
+        { title: canonicalFrom, expected: sha1, current },
+      );
+    }
+  };
+
+  const data = await client.executeWrite(
+    "move",
+    params,
+    (d) => d as {
+      move?: {
+        from?: string;
+        to?: string;
+        reason?: string;
+      };
+    },
+    { beforeAttempt: guard },
+  );
 
   const move = data.move;
   if (!move) {

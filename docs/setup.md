@@ -322,6 +322,7 @@ Example prompt:
   - `toTitle` (string, required)
   - `reason` (string, required) — reason for the move
   - `confirm` (boolean, optional) — default false; set to true to actually move
+  - `expectedSha1` (string, optional) — for `File:` titles, the current SHA-1 from `get-file-info`; must still match before the move is attempted
 
 Example prompt:
 
@@ -329,9 +330,149 @@ Example prompt:
 
 ---
 
+## Media management
+
+The server provides a practical file lifecycle: discovery, metadata, upload,
+replacement, revert, download, and safe deletion. Files are the generic
+MediaWiki concept (images, PDFs, audio, video, archives).
+
+### File tools at a glance
+
+| Area | Tools |
+|------|-------|
+| Discovery | `list-files`, `list-page-files`, `find-duplicate-files` |
+| Metadata | `get-file-info` (current metadata + version history), `get-file-usage` |
+| Upload | `upload-file` (dry-run by default), `complete-file-upload` (stash completion) |
+| Editing | `revert-file` (archived version), `edit-page`/`move-page` on `File:` titles |
+| Deletion | `delete-page` on `File:` titles (usage + version preview) |
+| Download | `download-file` (current or archived bytes, base64) |
+
+All list tools accept `limit` (default 10, max 500) and return `pagination`
+metadata (`pagesFetched`, `exhausted`, `capped`) so truncated results are
+never silent. `get-file-info` history is bounded by `historyLimit` with the
+same pagination metadata.
+
+### Allimages constraints
+
+`list-files` follows the MediaWiki `allimages` API rules:
+
+- `sort=name` — direction `ascending` | `descending`; `prefix`, `fromName`, `toName` filters
+- `sort=timestamp` — direction `newer` | `older`; `fromTimestamp`, `toTimestamp` filters
+
+Invalid combinations (e.g. a timestamp bound with `sort=name`) are rejected
+before any request.
+
+### Upload sources
+
+`upload-file` accepts a discriminated `source`:
+
+- **`base64`** — inline bytes. Syntax is validated and the decoded size is
+  computed mathematically and capped before any decode.
+- **`path`** — absolute path inside a configured `MEDIAWIKI_FILE_ROOTS` root.
+  Linux-only; descriptor-verified against the roots. The opened file is read
+  with an enforced transfer cap and the handle is closed on every path
+  (validation, multipart construction, and request failures).
+- **`url`** — `https` URL whose hostname is in `MEDIAWIKI_UPLOAD_URL_HOSTS`.
+  The wiki fetches the URL itself, so file bytes never pass through this
+  server; the local transfer cap applies to API request/response bodies only,
+  not to the URL's content.
+
+Uploads require a non-empty `comment` (audit trail), an explicit `intent`
+(`create` or `new-version`), and `descriptionText` for `create` (forbidden
+for `new-version` — the File-page description is edited separately with
+`edit-page`).
+
+### Conflict guards
+
+Every mutation re-checks the current state immediately before **every**
+network attempt, including internal `maxlag` retries and the post-`badtoken`
+CSRF refresh:
+
+- `upload-file`/`complete-file-upload` with `intent=create` — the target must
+  remain absent (`conflict` if it appeared).
+- `intent=new-version`, `revert-file`, `delete-page` (File: titles), and
+  `move-page` (File: titles) — `expectedCurrentSha1`/`expectedSha1` (from
+  `get-file-info`) must still match (`conflict` if the file changed).
+
+Mutation requests never retry ambiguous HTTP failures: under the mutation
+policy only API `maxlag` errors (known to be rejected before mutation) and a
+single `badtoken` refresh are retried, so a committed write is never
+duplicated by a blind retry.
+
+### Upload warnings and stashed completions
+
+Warnings are never ignored. When `action=upload` returns a warning instead of
+committing, `upload-file` reports the warning codes **and**, when the wiki
+stashed the bytes, the stash evidence (SHA-1, size, MIME type, and the wiki's
+canonical title from `query.stashimageinfo`) so the caller can complete the
+upload deliberately:
+
+`complete-file-upload` re-reads the stash (`prop=stashimageinfo` — note the
+response appears under `query.stashimageinfo`, not `query.pages`) and requires
+the caller to supply the expected stash evidence: `expectedStashSha1`,
+`expectedSize`, `expectedMimeType`, and `expectedFilename` are all **required**
+(the stateless server must have the full evidence to compare, so a stash can
+never be completed on an unverified or caller-forged basis) plus the wiki's own
+`canonicaltitle` from the stash record — an independent binding the caller
+does not control. Any mismatch fails with `conflict`. Completion uses
+`filekey` + `ignorewarnings=1`. Because the server is stateless,
+`acknowledgedWarnings` is a **caller attestation** that the reported warning
+codes were reviewed — the server cannot independently verify it against the
+original warning set. `filename`, `intent`, and the expected stash/current
+values must all be supplied from the earlier response.
+
+### Download credential safety
+
+`download-file` attaches session cookies **only** when the file URL's origin
+is the configured wiki origin. Cross-origin file URLs (CDNs, object storage)
+are fetched without credentials; redirects are followed manually with a hop
+limit, recalculating cookie eligibility at every hop. The transfer cap is
+enforced while streaming. The response advertises an output schema, so every
+successful call returns both a `structuredContent` object and the file bytes
+as a base64-encoded blob resource.
+
+### Deleting files
+
+`delete-page` on a `File:` title dry-runs a preview with the version count
+(bounded by `historyLimit`, with `versionCountExhausted` signaling older
+versions beyond the window) and usage list. `expectedSha1` (from
+`get-file-info`) is **required** for `File:` titles and is re-checked before
+every attempt; the unacknowledged in-use check also runs inside the
+per-attempt guard, so a file that becomes used between the preview and the
+request — or during a maxlag/badtoken retry — is refused unless
+`acknowledgeUsage=true`.
+
+Localized File-namespace aliases (`Datei:`, `Fichier:`, `Bild:`, …) are
+resolved through the wiki's `siteinfo` alias map before classification, so
+destructive file guards cannot be bypassed with a non-English prefix. The
+resolution is **fail-closed**: if the alias map cannot be fetched (network
+failure, permission problem), the delete or move is refused with
+`request_failed` instead of proceeding with the raw title.
+
+### Private wikis
+
+Media reads (`list-files`, `get-file-info`, `list-page-files`,
+`get-file-usage`, `find-duplicate-files`, `download-file`, and stash
+inspection) log in when credentials are configured, mirroring
+`search-pages`/`read-page`; `getStashedFileInfo` also maps the wiki's
+`notloggedin` stash error to `permission-denied`.
+
+Destructive operations authenticate before the namespace lookup: when
+credentials are configured, `delete-page`/`move-page` complete login first
+so private wikis never answer the `siteinfo` query anonymously (which would
+be rejected with `readapidenied`). A login failure or a failed namespace
+lookup refuses the operation with `request_failed`, and a failed lookup is
+never cached — a later authenticated attempt retries from scratch.
+
+---
+
 ## Read-only mode
 
-Set `READ_ONLY=true` to disable all write tools (`edit-page`, `delete-page`, `move-page`). Only `search-pages` and `read-page` remain available. This is useful for:
+Set `READ_ONLY=true` to disable all write tools (`edit-page`, `delete-page`,
+`move-page`, `upload-file`, `complete-file-upload`, `revert-file`). The read
+tools remain available: `search-pages`, `read-page`, `list-files`,
+`get-file-info`, `list-page-files`, `get-file-usage`, `find-duplicate-files`,
+and `download-file`. This is useful for:
 
 - Public or shared MCP endpoints
 - Demo or evaluation environments

@@ -263,18 +263,23 @@ describe.skipIf(process.platform !== "linux")("resolveFileFromRoot", () => {
     });
   });
 
-  it("rejects a chmod-denied root with source-not-allowed", async () => {
-    const root = await makeRoot("denied");
-    const file = path.join(root, "x.png");
-    await writeFile(file, "x");
-    await chmod(root, 0o000);
-    try {
-      const promise = resolveFileFromRoot(file, [root], 1024 * 1024);
-      await expect(promise).rejects.toMatchObject({ code: "source-not-allowed" });
-    } finally {
-      await chmod(root, 0o755);
-    }
-  });
+  // Root bypasses discretionary-access permission bits, so chmod(000) cannot
+  // create an inaccessible directory on root-run CI/container jobs.
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "rejects a chmod-denied root with source-not-allowed",
+    async () => {
+      const root = await makeRoot("denied");
+      const file = path.join(root, "x.png");
+      await writeFile(file, "x");
+      await chmod(root, 0o000);
+      try {
+        const promise = resolveFileFromRoot(file, [root], 1024 * 1024);
+        await expect(promise).rejects.toMatchObject({ code: "source-not-allowed" });
+      } finally {
+        await chmod(root, 0o755);
+      }
+    },
+  );
 });
 
 describe.skipIf(process.platform !== "linux")("resolveFileFromRoot — descriptor re-verification", () => {
