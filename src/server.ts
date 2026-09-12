@@ -1043,7 +1043,7 @@ function registerUploadFile(server: McpServer): void {
       try {
         const { filename, intent, source, comment, descriptionText, expectedCurrentSha1, confirm } = args;
         if (!confirm) {
-          const preview = await previewUploadFile(filename, intent, source);
+          const preview = await previewUploadFile({ filename, intent, source, comment });
           return {
             content: [
               {
@@ -1173,7 +1173,9 @@ function registerCompleteFileUpload(server: McpServer): void {
         "Complete a stashed upload from an earlier warned upload-file call. " +
         "The stash is re-read (prop=stashimageinfo) and compared against the " +
         "expected evidence (SHA-1, size, MIME, filename); any mismatch fails " +
-        "with conflict. acknowledgedWarnings is a caller attestation of the " +
+        "with conflict. The wiki's generated internal stash title is " +
+        "informational and is never used to bind the destination. " +
+        "acknowledgedWarnings is a caller attestation of the " +
         "warning codes. The intent guard from upload-file applies: create " +
         "asserts the target stays absent; new-version re-checks " +
         "expectedCurrentSha1 before every attempt. By default runs in " +
@@ -1202,8 +1204,8 @@ function registerCompleteFileUpload(server: McpServer): void {
 
         if (!confirm) {
           // Dry run performs exactly the same checks as the confirmed path:
-          // stash existence + evidence comparison (SHA-1, size, MIME,
-          // canonical title), expectedFilename binding, and the
+          // stash existence + evidence comparison (SHA-1, size, MIME),
+          // expectedFilename binding, and the
           // create/new-version target guard. It never sends the completion
           // request, so `wouldComplete` is only meaningful after the checks
           // pass.

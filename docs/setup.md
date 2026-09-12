@@ -404,21 +404,24 @@ duplicated by a blind retry.
 Warnings are never ignored. When `action=upload` returns a warning instead of
 committing, `upload-file` reports the warning codes **and**, when the wiki
 stashed the bytes, the stash evidence (SHA-1, size, MIME type, and the wiki's
-canonical title from `query.stashimageinfo`) so the caller can complete the
-upload deliberately:
+generated internal stash title from `query.stashimageinfo`) so the caller can
+complete the upload deliberately:
 
 `complete-file-upload` re-reads the stash (`prop=stashimageinfo` — note the
 response appears under `query.stashimageinfo`, not `query.pages`) and requires
 the caller to supply the expected stash evidence: `expectedStashSha1`,
 `expectedSize`, `expectedMimeType`, and `expectedFilename` are all **required**
 (the stateless server must have the full evidence to compare, so a stash can
-never be completed on an unverified or caller-forged basis) plus the wiki's own
-`canonicaltitle` from the stash record — an independent binding the caller
-does not control. Any mismatch fails with `conflict`. Completion uses
-`filekey` + `ignorewarnings=1`. Because the server is stateless,
-`acknowledgedWarnings` is a **caller attestation** that the reported warning
-codes were reviewed — the server cannot independently verify it against the
-original warning set. `filename`, `intent`, and the expected stash/current
+never be completed on an unverified or caller-forged basis). Any mismatch fails
+with `conflict`. The wiki's `canonicaltitle` is a generated internal storage
+title (for example `File:20260912050441!phpZx2Kyr.png`), not the requested
+destination; it is reported as informational metadata and is deliberately
+**not** compared against the destination. Destination binding is enforced
+instead by `expectedFilename` plus the create/new-version target guard.
+Completion uses `filekey` + `ignorewarnings=1`. Because the server is
+stateless, `acknowledgedWarnings` is a **caller attestation** that the reported
+warning codes were reviewed — the server cannot independently verify it against
+the original warning set. `filename`, `intent`, and the expected stash/current
 values must all be supplied from the earlier response.
 
 ### Download credential safety

@@ -277,8 +277,9 @@ export interface StashedFileEvidence {
   sha1: string;
   size: number;
   mimeType: string;
-  /** Canonical File: title recorded by the wiki at stash time
-   * (prop=stashimageinfo). */
+  /** Wiki-generated internal storage title recorded at stash time
+   * (prop=stashimageinfo), e.g. `File:20260912050441!phpZx2Kyr.png`.
+   * Informational only: it is never compared against the destination. */
   canonicalTitle: string;
 }
 

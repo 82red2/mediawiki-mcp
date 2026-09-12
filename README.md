@@ -343,9 +343,10 @@ Media management implemented (task: [[Media Management]]). New tools:
 - **Write** — `upload-file` (base64 / configured-root paths / allowlisted
   HTTPS URLs, dry-run first, warnings never ignored, stash evidence
   returned), `complete-file-upload` (stateless stash completion with
-  mandatory caller-supplied evidence — SHA-1, size, MIME, filename — bound
-  independently by the wiki's stash `canonicaltitle` and validated against
-  `prop=stashimageinfo`), `revert-file` (archived-version revert with
+  mandatory caller-supplied evidence — SHA-1, size, MIME, filename —
+  validated against `prop=stashimageinfo`; the wiki's generated internal
+  stash `canonicaltitle` is informational only and never binds the
+  destination), `revert-file` (archived-version revert with
   re-checked SHA-1).
 - File-aware `delete-page` (usage + version preview, `acknowledgeUsage`,
   `expectedSha1` — required for File titles, with the in-use check run

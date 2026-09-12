@@ -573,7 +573,7 @@ describe("upload source validation and preview", () => {
     const client = makeClient(mock);
 
     await expect(
-      previewUploadFile("New.png", "create", { kind: "base64", value: "not-base64!!" }, client),
+      previewUploadFile({ filename: "New.png", intent: "create", source: { kind: "base64", value: "not-base64!!" }, comment: "c" }, client),
     ).rejects.toThrow(/invalid/);
     expect(mock.requests.length).toBe(0);
 
@@ -586,7 +586,7 @@ describe("upload source validation and preview", () => {
 
     // 32 bytes decodes to 24 bytes — under cap; 2000 chars would exceed.
     await expect(
-      previewUploadFile("New.png", "create", { kind: "base64", value: "a".repeat(2000) }, client),
+      previewUploadFile({ filename: "New.png", intent: "create", source: { kind: "base64", value: "a".repeat(2000) }, comment: "c" }, client),
     ).rejects.toThrow(/file-too-large/);
     expect(mock.requests.length).toBe(0);
 
@@ -601,10 +601,11 @@ describe("upload source validation and preview", () => {
       const mock = await apiServer({ imageinfo: () => imageInfoPage(false) });
       const client = makeClient(mock, { fileRoots: [dir] });
 
-      const preview = await previewUploadFile("X.txt", "create", { kind: "path", value: file }, client);
+      const preview = await previewUploadFile({ filename: "X.txt", intent: "create", source: { kind: "path", value: file }, comment: "c" }, client);
 
       expect(preview.dryRun).toBe(true);
       expect(preview.exists).toBe(false);
+      expect(preview.comment).toBe("c");
       expect((preview.source as { bytes?: number }).bytes).toBe(5);
 
       await mock.close();
@@ -623,7 +624,7 @@ describe("upload source validation and preview", () => {
       await writeFile(file, "hello");
       try {
         await expect(
-          previewUploadFile("X.txt", "create", { kind: "path", value: file }, client),
+          previewUploadFile({ filename: "X.txt", intent: "create", source: { kind: "path", value: file }, comment: "c" }, client),
         ).rejects.toThrow(/source-not-allowed|roots/i);
       } finally {
         await import("node:fs/promises").then((fs) => fs.rm(other, { recursive: true, force: true }));
@@ -639,14 +640,12 @@ describe("upload source validation and preview", () => {
     const client = makeClient(mock, { uploadUrlHosts: ["files.example.com"] });
 
     await expect(
-      previewUploadFile("X.png", "create", { kind: "url", value: "https://evil.example/x.png" }, client),
+      previewUploadFile({ filename: "X.png", intent: "create", source: { kind: "url", value: "https://evil.example/x.png" }, comment: "c" }, client),
     ).rejects.toThrow(/source-not-allowed|allowlist/);
     expect(mock.requests.length).toBe(0);
 
     const preview = await previewUploadFile(
-      "X.png",
-      "create",
-      { kind: "url", value: "https://files.example.com/x.png" },
+      { filename: "X.png", intent: "create", source: { kind: "url", value: "https://files.example.com/x.png" }, comment: "c" },
       client,
     );
     expect(preview.dryRun).toBe(true);
@@ -878,7 +877,9 @@ describe("uploadFile", () => {
                 sha1: "shastash",
                 size: 5,
                 mime: "image/png",
-                canonicaltitle: "File:Example.png",
+                // MediaWiki stashes warned uploads under a generated internal
+                // title, not the requested destination.
+                canonicaltitle: "File:20260912050441!phpZx2Kyr.png",
               },
             ],
           },
@@ -910,7 +911,7 @@ describe("uploadFile", () => {
     expect(result.stashed?.sha1).toBe("shastash");
     expect(result.stashed?.fileKey).toBe("stash-key-1");
     expect(result.stashed?.mimeType).toBe("image/png");
-    expect(result.stashed?.canonicalTitle).toBe("File:Example.png");
+    expect(result.stashed?.canonicalTitle).toBe("File:20260912050441!phpZx2Kyr.png");
 
     await mock.close();
   });
@@ -918,6 +919,8 @@ describe("uploadFile", () => {
 
 describe("completeFileUpload", () => {
   // The real response shape of prop=stashimageinfo: query.stashimageinfo.
+  // Warned uploads are stashed under a generated internal title, NOT the
+  // requested destination.
   const STASH_RESPONSE = {
     query: {
       stashimageinfo: [
@@ -925,7 +928,7 @@ describe("completeFileUpload", () => {
           sha1: "shastash",
           size: 5,
           mime: "image/png",
-          canonicaltitle: "File:X.png",
+          canonicaltitle: "File:20260912050441!phpZx2Kyr.png",
         },
       ],
     },
@@ -1123,28 +1126,98 @@ describe("completeFileUpload", () => {
     await mock.close();
   });
 
-  it("fails with conflict when the stash canonical title does not match", async () => {
+  it("does not conflict on the wiki's generated stash canonical title", async () => {
+    // MediaWiki stores warned uploads under a generated internal title
+    // (e.g. File:20260912050441!phpZx2Kyr.png) that never equals the
+    // requested destination. Completion must succeed regardless.
     const mock = await apiServer({
       stashimageinfo: () => ({
-        query: { stashimageinfo: [{ sha1: "shastash", size: 5, mime: "image/png", canonicaltitle: "File:Other.png" }] },
+        query: { stashimageinfo: [{ sha1: "shastash", size: 5, mime: "image/png", canonicaltitle: "File:20260912050441!phpZx2Kyr.png" }] },
+      }),
+      imageinfo: () => imageInfoPage(false),
+      upload: (_attempt, parts) => ({
+        upload: { result: "Success", filename: parts.get("filename"), pageid: 11 },
       }),
     });
     const client = makeClient(mock);
 
-    await expect(
-      completeFileUpload(
-        {
-          fileKey: "k",
-          filename: "X.png",
-          intent: "create",
-          comment: "c",
-          acknowledgedWarnings: ["exists"],
-          ...EVIDENCE,
-          descriptionText: "d",
-        },
-        client,
-      ),
-    ).rejects.toThrow(/canonicaltitle/);
+    const result = await completeFileUpload(
+      {
+        fileKey: "k",
+        filename: "X.png",
+        intent: "create",
+        comment: "c",
+        acknowledgedWarnings: ["exists"],
+        ...EVIDENCE,
+        descriptionText: "d",
+      },
+      client,
+    );
+    expect(result.success).toBe(true);
+
+    await mock.close();
+  });
+
+  it("completes a duplicate-warning stash with a generated title (create)", async () => {
+    const mock = await apiServer({
+      stashimageinfo: () => ({
+        query: { stashimageinfo: [{ sha1: "shastash", size: 5, mime: "image/png", canonicaltitle: "File:20260912050441!phpZx2Kyr.png" }] },
+      }),
+      imageinfo: () => imageInfoPage(false),
+      upload: (_attempt, parts) => ({
+        upload: { result: "Success", filename: parts.get("filename"), pageid: 21 },
+      }),
+    });
+    const client = makeClient(mock);
+
+    const result = await completeFileUpload(
+      {
+        fileKey: "dup-key",
+        filename: "MCP-tool-smoke-test.png",
+        intent: "create",
+        comment: "duplicate acknowledged",
+        acknowledgedWarnings: ["duplicate"],
+        expectedStashSha1: "shastash",
+        expectedSize: 5,
+        expectedMimeType: "image/png",
+        expectedFilename: "File:MCP-tool-smoke-test.png",
+        descriptionText: "d",
+      },
+      client,
+    );
+    expect(result.success).toBe(true);
+
+    await mock.close();
+  });
+
+  it("completes an exists-warning new-version stash with a generated title", async () => {
+    const mock = await apiServer({
+      stashimageinfo: () => ({
+        query: { stashimageinfo: [{ sha1: "shastash", size: 5, mime: "image/png", canonicaltitle: "File:20260912050441!phpZx2Kyr.png" }] },
+      }),
+      imageinfo: () => imageInfoPage(true, CURRENT_INFO),
+      upload: (_attempt, parts) => ({
+        upload: { result: "Success", filename: parts.get("filename"), pageid: 31, newrevid: 9 },
+      }),
+    });
+    const client = makeClient(mock);
+
+    const result = await completeFileUpload(
+      {
+        fileKey: "exists-key",
+        filename: "Example.png",
+        intent: "new-version",
+        comment: "replacement acknowledged",
+        acknowledgedWarnings: ["exists"],
+        expectedStashSha1: "shastash",
+        expectedSize: 5,
+        expectedMimeType: "image/png",
+        expectedFilename: "File:Example.png",
+        expectedCurrentSha1: "sha1aaa",
+      },
+      client,
+    );
+    expect(result.success).toBe(true);
 
     await mock.close();
   });

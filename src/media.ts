@@ -625,6 +625,12 @@ function fileKeyOf(upload: Record<string, unknown>): string | undefined {
  * its own `query.stashimageinfo` key (same entry shape as imageinfo).
  * `notloggedin` is surfaced as `permission-denied`; a missing/expired key is
  * surfaced as `stash-not-found`.
+ *
+ * `canonicalTitle` is the wiki's generated internal storage title for the
+ * stash (for example `File:20260912050441!phpZx2Kyr.png`), not the requested
+ * destination. It is returned as informational metadata and is never used to
+ * bind the completion to a destination; destination binding comes from
+ * `expectedFilename` plus the create/new-version target guard.
  */
 export async function getStashedFileInfo(
   fileKey: string,
@@ -703,25 +709,30 @@ function redactFileKey(fileKey: string): string {
  * content — it applies only to API request/response bodies.
  */
 export async function previewUploadFile(
-  filename: string,
-  intent: UploadIntent,
-  source: UploadSource,
+  opts: {
+    filename: string;
+    intent: UploadIntent;
+    source: UploadSource;
+    comment: string;
+  },
   client: MediaWikiClient = getClient(),
 ): Promise<UploadPreview> {
   const policy = client.mediaPolicy;
-  const normalized = normalizeFileTitle(filename);
-  const log = getLogger().child({ operation: "previewUploadFile", filename, intent, kind: source.kind });
+  const normalized = normalizeFileTitle(opts.filename);
+  const log = getLogger().child({ operation: "previewUploadFile", filename: opts.filename, intent: opts.intent, kind: opts.source.kind });
   log.info("previewing upload");
 
   const preview: UploadPreview = {
     dryRun: true,
     filename: normalized,
-    intent,
+    intent: opts.intent,
     exists: false,
-    source: { kind: source.kind },
-    comment: "",
+    source: { kind: opts.source.kind },
+    comment: opts.comment,
     message: "",
   };
+
+  const source = opts.source;
 
   let handle: import("node:fs/promises").FileHandle | undefined;
   try {
@@ -801,9 +812,9 @@ function verifyIntentFields(
  *
  * Warnings are never ignored: when the wiki returns warnings rather than a
  * success, the upload is not committed. If the wiki stashed the bytes, the
- * response carries the stash evidence (SHA-1, size, MIME, canonical
- * filename) so the caller can complete it deliberately via
- * `completeFileUpload`.
+ * response carries the stash evidence (SHA-1, size, MIME, and the wiki's
+ * generated internal stash title as informational metadata) so the caller
+ * can complete it deliberately via `completeFileUpload`.
  *
  * URL sources are fetched by the wiki itself; the local transfer cap applies
  * to API request/response bodies, not to the URL content.
@@ -1002,10 +1013,17 @@ export async function uploadFile(
 }
 
 /**
- * Re-read the stash and compare it against the expected evidence, binding
- * the completion to the wiki's own recorded canonical title. Throws
- * `conflict` on any mismatch. Shared by `completeFileUpload` and its
- * dry-run preview so both perform exactly the same advertised checks.
+ * Re-read the stash and compare it against the caller-supplied evidence
+ * (SHA-1, size, MIME). Throws `conflict` on any mismatch. Shared by
+ * `completeFileUpload` and its dry-run preview so both perform exactly the
+ * same advertised checks.
+ *
+ * The stash's `canonicalTitle` is deliberately NOT compared against the
+ * requested destination: MediaWiki stores warned uploads under a generated
+ * internal title (e.g. `File:20260912050441!phpZx2Kyr.png`), so requiring it
+ * to equal the destination would reject every valid warning stash. The
+ * destination is bound instead by `expectedFilename` plus the
+ * create/new-version target guard, while this function binds the bytes.
  */
 async function verifyStashEvidence(
   fileKey: string,
@@ -1027,11 +1045,6 @@ async function verifyStashEvidence(
   }
   if (stashed.mimeType.toLowerCase() !== expected.expectedMimeType.toLowerCase()) {
     mismatches.push("mime");
-  }
-  if (stashed.canonicalTitle === "") {
-    mismatches.push("canonicaltitle");
-  } else if (!sameFileTitle(stashed.canonicalTitle, normalized)) {
-    mismatches.push("canonicaltitle");
   }
   if (mismatches.length > 0) {
     throw new MediaWikiApiError(
@@ -1201,10 +1214,12 @@ export async function previewCompleteFileUpload(
  * The server is stateless: every expected value must come from the caller,
  * typically derived from the evidence returned by `upload-file`. The stash is
  * re-read (prop=stashimageinfo) and compared against the expected SHA-1,
- * size, MIME type, and the wiki's recorded canonical title — any mismatch
- * fails with `conflict`. `acknowledgedWarnings` is a caller attestation that
- * the earlier warning codes were reviewed; the stateless server cannot
- * independently verify it against the original warning set.
+ * size, and MIME type — any mismatch fails with `conflict`. The wiki's
+ * generated internal `canonicaltitle` is informational only and never binds
+ * the destination; destination binding comes from `expectedFilename` plus the
+ * create/new-version target guard. `acknowledgedWarnings` is a caller
+ * attestation that the earlier warning codes were reviewed; the stateless
+ * server cannot independently verify it against the original warning set.
  *
  * The intent contract is the same as `upload-file`: `create` asserts the
  * target stays absent before every attempt; `new-version` requires
@@ -1287,7 +1302,7 @@ export async function completeFileUpload(
   }
 
   // Re-read the stash and compare it against the expected evidence (SHA-1,
-  // size, MIME, canonical title).
+  // size, MIME).
   await verifyStashEvidence(
     opts.fileKey,
     {
