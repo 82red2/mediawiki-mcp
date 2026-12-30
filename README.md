@@ -336,6 +336,19 @@ mediawiki-mcp/
 
 ## Release notes
 
+### v0.2.0 — 2026-12-30
+
+Maintenance and packaging release.
+
+- Relicensed the project from ISC to MIT.
+- Renamed the package from `@82org2/mediawiki-mcp` to `@82red2/mediawiki-mcp`, following the repository move to the personal account.
+- Moved CI and publish jobs from a self-hosted runner to GitHub-hosted Ubuntu runners.
+- Updated dependencies to clear all known security advisories: 2 critical, 5 high, and 7 moderate. Notable updates include the MCP TypeScript SDK 2.6.0, Zod 4.6.7, and Vitest 4.1.12. `npm audit` now reports 0 vulnerabilities.
+- Added an AI disclosure, a security policy, and a fork-only contribution policy.
+- Replaced personal wiki domain examples with `wiki.example.com`.
+
+Upgrade note: install `@82red2/mediawiki-mcp`. Version `0.1.0` is the last release under the `@82org2` scope.
+
 ### v0.1.0 — 2026-09-11
 
 Media management implemented (task: [[Media Management]]). New tools:
