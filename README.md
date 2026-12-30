@@ -2,6 +2,10 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server for [MediaWiki](https://www.mediawiki.org/). It exposes MediaWiki page search, retrieval, and maintenance (edit, delete, move) capabilities as MCP tools that any MCP-compatible AI client can invoke.
 
+## AI Disclosure
+
+This project was created for use with my personal stack. Most of the code is AI-generated. Review and test it before using it with your own wiki, especially before running any write operation.
+
 ## Features
 
 - Full-text page search
