@@ -389,6 +389,10 @@ Configuration (locked down by default): `MEDIAWIKI_MAX_TRANSFER_BYTES`,
 `MEDIAWIKI_FILE_ROOTS`, `MEDIAWIKI_UPLOAD_URL_HOSTS`; docker-compose now
 forwards all three. See [`docs/setup.md`](docs/setup.md#media-management).
 
+## Contributing
+
+This is a personal project. Forks are welcome. Pull requests are not accepted.
+
 ## License
 
 MIT
