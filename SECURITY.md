@@ -6,7 +6,7 @@ Only the latest release is supported with security fixes. Older versions are not
 
 ## Reporting a Vulnerability
 
-Do not open a public issue for a security problem.
+Please do not report security vulnerabilities in public issues. General bugs and questions are welcome in the issue tracker.
 
 Use GitHub's private vulnerability reporting on the Security tab:
 
