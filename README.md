@@ -43,18 +43,18 @@ with `read:packages` (fine-grained tokens are **not** supported).
 
    ```
    //npm.pkg.github.com/:_authToken=<your-read:packages-PAT>
-   @82org2:registry=https://npm.pkg.github.com
+   @82red2:registry=https://npm.pkg.github.com
    ```
 
 2. Install globally or run one-off:
 
    ```bash
    # global install
-   npm install -g @82org2/mediawiki-mcp
+   npm install -g @82red2/mediawiki-mcp
    mediawiki-mcp        # binary on PATH (shebang → dist/index.js)
 
    # one-off run (no global install)
-   npx @82org2/mediawiki-mcp
+   npx @82red2/mediawiki-mcp
    ```
 
 The `package.json` name, version, and `publishConfig` are already wired for
@@ -65,7 +65,7 @@ this path; `bin` + the `#!/usr/bin/env node` shebang enable the `npx`/global flo
 Clone the repository and build from source:
 
 ```bash
-git clone https://github.com/82org2/mediawiki-mcp.git
+git clone https://github.com/82red2/mediawiki-mcp.git
 cd mediawiki-mcp
 npm install
 npm run build
@@ -156,7 +156,7 @@ If your wiki uses a non-standard Action API path (for example, `https://wiki.exa
 "MEDIAWIKI_API_PATH": "/api.php"
 ```
 
-If you installed globally via GitHub Packages (`npm i -g @82org2/mediawiki-mcp`),
+If you installed globally via GitHub Packages (`npm i -g @82red2/mediawiki-mcp`),
 use the binary directly instead — no `node` wrapper or absolute path needed:
 
 ```json
@@ -387,4 +387,4 @@ forwards all three. See [`docs/setup.md`](docs/setup.md#media-management).
 
 ## License
 
-ISC
+MIT

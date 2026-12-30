@@ -1,6 +1,5 @@
-# PR-time CI for @82org2/mediawiki-mcp.
-# Runs inside a Node 24 container on the self-hosted runner.
-# The runner is configured to reject jobs that do not specify a container.
+# PR-time CI for @82red2/mediawiki-mcp.
+# Runs on a GitHub-hosted Ubuntu runner with Node.js 24.
 
 name: CI
 
@@ -22,14 +21,16 @@ concurrency:
 
 jobs:
   ci:
-    runs-on: self-hosted
-
-    container:
-      image: node:24
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       - name: Install dependencies
         run: npm ci
